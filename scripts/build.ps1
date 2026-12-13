@@ -28,6 +28,21 @@ $targetingLiveApp = [string]::Equals(
     [System.StringComparison]::OrdinalIgnoreCase
 )
 
+function Resolve-CMakeVsGenerator {
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhere) {
+        $ver = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion 2>$null | Select-Object -First 1)
+        if ($ver -match "^(\d+)\.") {
+            switch ([int]$Matches[1]) {
+                18 { return "Visual Studio 18 2026" }
+                17 { return "Visual Studio 17 2022" }
+                16 { return "Visual Studio 16 2019" }
+            }
+        }
+    }
+    return ""
+}
+
 function Resolve-DotNetSdk {
     $candidates = @()
     $cmd = Get-Command dotnet -ErrorAction SilentlyContinue
@@ -66,7 +81,14 @@ New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 Write-Host "`n=== [1/4] Building Native C++20 WFP Engine (aegis_wfp.dll) ==="
 $wfpSrc = Join-Path $repoRoot "native\wfp"
 $wfpBuild = Join-Path $wfpSrc "build"
-& cmake -S $wfpSrc -B $wfpBuild -G "Visual Studio 17 2022" -A x64
+$cmakeGen = Resolve-CMakeVsGenerator
+$cmakeArgs = @("-S", $wfpSrc, "-B", $wfpBuild)
+if (-not [string]::IsNullOrWhiteSpace($cmakeGen)) {
+    Write-Host "[cmake] Using generator: $cmakeGen"
+    $cmakeArgs += @("-G", $cmakeGen)
+}
+$cmakeArgs += @("-A", "x64")
+& cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for native/wfp" }
 & cmake --build $wfpBuild --config Release --parallel
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed for native/wfp" }
