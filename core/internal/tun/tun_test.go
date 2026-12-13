@@ -309,7 +309,13 @@ func TestNetstackSustainedTCPThroughputNoRACKCollapse(t *testing.T) {
 	if retrans > 10 {
 		t.Fatalf("spurious TCP retransmit storm detected on lossless TUN link: retransmits=%d", retrans)
 	}
-	if mbps < 100 {
-		t.Fatalf("TUN netstack throughput collapsed: %.1f Mbps (expected >= 100 Mbps)", mbps)
+	minMbps := 100.0
+	if os.Getenv("CI") != "" {
+		// Shared CI runners under -race add 5-10x instrumentation overhead while running packages in parallel.
+		// A real RACK collapse drops below ~5 Mbps alongside a retransmit storm.
+		minMbps = 30.0
+	}
+	if mbps < minMbps {
+		t.Fatalf("TUN netstack throughput collapsed: %.1f Mbps (expected >= %.0f Mbps)", mbps, minMbps)
 	}
 }
