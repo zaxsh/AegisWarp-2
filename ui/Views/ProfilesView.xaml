@@ -1,0 +1,199 @@
+<UserControl x:Class="AegisWarp.UI.Views.ProfilesView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <DockPanel>
+        <!-- Pinned Header -->
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,16">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Style="{StaticResource SecondaryButton}"
+                        Content="Import .conf"
+                        Command="{Binding ImportWireGuardConfCommand}"
+                        Margin="0,0,8,0" />
+                <Button Style="{StaticResource PrimaryButton}"
+                        Content="Save changes"
+                        Command="{Binding SaveCommand}" />
+            </StackPanel>
+            <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="Split Tunnel &amp; Profiles" FontSize="19" FontWeight="SemiBold" Foreground="{StaticResource InkPrimary}" />
+                <TextBlock Text="{Binding StatusMessage}" FontSize="12" Foreground="{StaticResource InkSecondary}" Margin="0,2,0,0" />
+            </StackPanel>
+        </DockPanel>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="0,0,6,8">
+                <!-- Tunnel Profiles Section -->
+                <TextBlock Text="Tunnel profiles" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource InkPrimary}" Margin="0,0,0,10" />
+                <ItemsControl ItemsSource="{Binding Profiles}" Margin="0,0,0,20">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="{StaticResource SurfaceSubtle}"
+                                    BorderBrush="{StaticResource BorderHairline}"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="12,10"
+                                    Margin="0,0,0,6">
+                                <DockPanel>
+                                    <!-- Active Badge -->
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
+                                            <StackPanel.Visibility>
+                                                <MultiBinding Converter="{StaticResource MultiStrEqToVis}">
+                                                    <Binding Path="Id" />
+                                                    <Binding Path="DataContext.ActiveProfileId" RelativeSource="{RelativeSource AncestorType=UserControl}" />
+                                                </MultiBinding>
+                                            </StackPanel.Visibility>
+                                            <Ellipse Width="7" Height="7" Fill="{StaticResource StatusGood}" VerticalAlignment="Center" Margin="0,1,6,0" />
+                                            <TextBlock Text="Active" FontSize="12" FontWeight="Medium" Foreground="{StaticResource StatusGood}" />
+                                        </StackPanel>
+
+                                        <Button Style="{StaticResource SecondaryButton}"
+                                                Padding="10,4"
+                                                FontSize="12"
+                                                Content="Use profile"
+                                                Command="{Binding DataContext.ActivateProfileCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}">
+                                            <Button.Visibility>
+                                                <MultiBinding Converter="{StaticResource MultiStrEqToVis}" ConverterParameter="invert">
+                                                    <Binding Path="Id" />
+                                                    <Binding Path="DataContext.ActiveProfileId" RelativeSource="{RelativeSource AncestorType=UserControl}" />
+                                                </MultiBinding>
+                                            </Button.Visibility>
+                                        </Button>
+                                    </StackPanel>
+
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Name}" FontWeight="Medium" FontSize="13" Foreground="{StaticResource InkPrimary}" />
+                                        <TextBlock Text="{Binding Type, Converter={StaticResource EnumLabel}}" FontSize="11.5" Foreground="{StaticResource InkMuted}" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <Border Style="{StaticResource HairlineRule}" Margin="0,0,0,18" />
+
+                <!-- Split Tunneling Rules Section -->
+                <DockPanel Margin="0,0,0,14">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="Mode" FontSize="12" Foreground="{StaticResource InkSecondary}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                        <ComboBox Width="126" ItemsSource="{Binding SplitModes}" SelectedItem="{Binding SplitTunnelMode}" Margin="0,0,8,0" />
+                        <Button Style="{StaticResource SecondaryButton}" Content="Browse .exe" Command="{Binding BrowseExecutableCommand}" />
+                    </StackPanel>
+                    <TextBlock Text="Split tunneling" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource InkPrimary}" VerticalAlignment="Center" />
+                </DockPanel>
+
+                <!-- Applications Grid -->
+                <Grid Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="16" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Installed applications" FontSize="12" Foreground="{StaticResource InkSecondary}" Margin="0,0,0,6" />
+                        <ListBox ItemsSource="{Binding DiscoveredApps}" Height="156">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource GhostButton}"
+                                                Padding="8,2"
+                                                FontSize="11.5"
+                                                Content="Add"
+                                                VerticalAlignment="Center"
+                                                Command="{Binding DataContext.AddDiscoveredAppCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}" />
+                                        <StackPanel Margin="0,0,8,0">
+                                            <TextBlock Text="{Binding Name}" FontSize="12.5" Foreground="{StaticResource InkPrimary}" />
+                                            <TextBlock Text="{Binding ExecutablePath}" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="{StaticResource InkMuted}" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="Active app rules" FontSize="12" Foreground="{StaticResource InkSecondary}" Margin="0,0,0,6" />
+                        <ListBox ItemsSource="{Binding SplitApps}" Height="156">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource GhostButton}"
+                                                Padding="8,2"
+                                                FontSize="11.5"
+                                                Content="Remove"
+                                                VerticalAlignment="Center"
+                                                Command="{Binding DataContext.RemoveAppCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}" />
+                                        <TextBlock Text="{Binding}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource InkPrimary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+                </Grid>
+
+                <!-- IP/CIDR & Domain Lists (with Remove buttons!) -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="16" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="IP &amp; CIDR rules" FontSize="12" Foreground="{StaticResource InkSecondary}" Margin="0,0,0,6" />
+                        <DockPanel Margin="0,0,0,6">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Content="Add" Height="34" Padding="14,0" Command="{Binding AddCidrCommand}" Margin="6,0,0,0" />
+                            <TextBox Text="{Binding NewCidrInput, UpdateSourceTrigger=PropertyChanged}" Tag="e.g. 192.168.10.0/24" />
+                        </DockPanel>
+                        <ListBox ItemsSource="{Binding SplitCidrs}" Height="104">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource GhostButton}"
+                                                Padding="7,2"
+                                                FontSize="11.5"
+                                                Content="Remove"
+                                                Command="{Binding DataContext.RemoveCidrCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}" />
+                                        <TextBlock Text="{Binding}" FontFamily="{StaticResource MonoFont}" FontSize="12" VerticalAlignment="Center" Foreground="{StaticResource InkPrimary}" />
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="Domain rules" FontSize="12" Foreground="{StaticResource InkSecondary}" Margin="0,0,0,6" />
+                        <DockPanel Margin="0,0,0,6">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Content="Add" Height="34" Padding="14,0" Command="{Binding AddDomainCommand}" Margin="6,0,0,0" />
+                            <TextBox Text="{Binding NewDomainInput, UpdateSourceTrigger=PropertyChanged}" Tag="e.g. corp.internal.example" />
+                        </DockPanel>
+                        <ListBox ItemsSource="{Binding SplitDomains}" Height="104">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource GhostButton}"
+                                                Padding="7,2"
+                                                FontSize="11.5"
+                                                Content="Remove"
+                                                Command="{Binding DataContext.RemoveDomainCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}" />
+                                        <TextBlock Text="{Binding}" FontFamily="{StaticResource MonoFont}" FontSize="12" VerticalAlignment="Center" Foreground="{StaticResource InkPrimary}" />
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

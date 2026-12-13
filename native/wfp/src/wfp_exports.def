@@ -1,0 +1,10 @@
+LIBRARY aegis_wfp
+EXPORTS
+    AegisWfpGetAbiVersion
+    AegisWfpCheckBfeRunning
+    AegisWfpApplyPolicy
+    AegisWfpRemovePermanentFilters
+    AegisWfpRemoveAllObjects
+    AegisWfpGetStatus
+    AegisWfpGetLastErrorMessage
+    AegisWfpDryRunPolicy

@@ -1,0 +1,15 @@
+# AegisWarp-2 Editorial Commercial — Asset Credits & Licenses
+
+## Fonts (SIL Open Font License 1.1)
+- "Geist" & "Geist Mono" by Vercel — SIL Open Font License 1.1 (see public/fonts/OFL-Geist.txt)
+
+## Tactile Foley & Studio Air (All Creative Commons 0 1.0 Public Domain)
+All audio assets are real recorded CC0 1.0 files from the bundled CC0 kit (credit optional; listed as proof of source):
+- "apartment-room-tone" by cMilan (Freesound) — CC0 1.0 — https://freesound.org/people/cMilan/sounds/426767/
+- "Classic Click" by adh.dreaming (Freesound) — CC0 1.0 — https://freesound.org/people/adh.dreaming/sounds/671105/
+- "soft_impact3" by peoplearehappy (Freesound) — CC0 1.0 — https://freesound.org/people/peoplearehappy/sounds/841274/
+- "impactSoft_heavy_000" by Kenney (kenney.nl) — CC0 1.0 — https://kenney.nl/assets/impact-sounds
+- "Whoosh" by qubodup (Freesound) — CC0 1.0 — https://freesound.org/people/qubodup/sounds/60013/
+- "fast-simple-chop-5" by dave.des (Freesound) — CC0 1.0 — https://freesound.org/people/dave.des/sounds/127197/
+- "Click / Tick" by Squirrel_404 (Freesound) — CC0 1.0 — https://freesound.org/people/Squirrel_404/sounds/683048/
+- "toggle_001" / "select_001" / "confirmation_001" / "glass_001" by Kenney (kenney.nl) — CC0 1.0 — https://kenney.nl/assets/interface-sounds

@@ -1,0 +1,36 @@
+# Build outputs
+App/
+dist/
+out/
+build/
+native/wfp/build/
+.cache/
+.andromity/
+
+# Go
+*.exe
+*.dll
+*.test
+*.out
+coverage.txt
+
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+TestResults/
+
+# Runtime / Local State
+*.db
+*.db-shm
+*.db-wal
+*.sealed
+*.key
+.env
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

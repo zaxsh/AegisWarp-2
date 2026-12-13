@@ -1,0 +1,109 @@
+name: AegisWarp-2 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-test-package:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go (from core/go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is available
+        shell: powershell
+        run: |
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $found = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $found -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build all 3 components into clean 4-binary App/ layout
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+
+      - name: Package Windows .exe installer + portable ZIP and verify SHA256SUMS.txt
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+          if (-not (Test-Path -LiteralPath "dist\AegisWarp-2-v2.0.0-win-x64-Setup.exe")) { throw "Missing Setup.exe" }
+          if (-not (Test-Path -LiteralPath "dist\AegisWarp-2-v2.0.0-win-x64-portable.zip")) { throw "Missing portable ZIP" }
+          $sums = Get-Content dist\SHA256SUMS.txt -Raw
+          if (-not $sums.Contains("AegisWarp-2-v2.0.0-win-x64-Setup.exe")) { throw "SHA256SUMS.txt missing Setup.exe" }
+          if (-not $sums.Contains("AegisWarp-2-v2.0.0-win-x64-portable.zip")) { throw "SHA256SUMS.txt missing portable ZIP" }
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Run full verification suite (C++, PE exports, Clean-Room, Go -race, .NET xUnit, PS AST, Installer)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1
+
+      - name: Run live --doctor and CLI smoke tests
+        shell: powershell
+        run: |
+          .\App\aegiswarp-core.exe --cli --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\App\aegiswarp-core.exe --doctor
+
+      - name: Smoke-test Setup.exe (silent install, tray-minimized upgrade, clean uninstall)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = (Resolve-Path "dist\AegisWarp-2-v2.0.0-win-x64-Setup.exe").Path
+          $testDir = Join-Path $env:RUNNER_TEMP "AegisWarp2 Smoke Dir"
+          $sentinelDir = Join-Path $env:LOCALAPPDATA "AegisWarp2"
+          $sentinelFile = Join-Path $sentinelDir ".ci-smoke-sentinel"
+          New-Item -ItemType Directory -Force -Path $sentinelDir | Out-Null
+          Set-Content -LiteralPath $sentinelFile -Value "preserve-me"
+
+          $p1 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/TASKS=autostart","/DIR=`"$testDir`"" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Install failed with exit code $($p1.ExitCode)" }
+          foreach ($rel in @("App\AegisWarp.exe","App\aegiswarp-core.exe","App\aegis_wfp.dll","App\wintun.dll","unins000.exe")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $testDir $rel))) { throw "Missing installed file: $rel" }
+          }
+          $startLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\AegisWarp-2\AegisWarp-2.lnk"
+          if (-not (Test-Path -LiteralPath $startLnk)) { throw "Missing Start Menu shortcut: $startLnk" }
+          $runVal = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AegisWarp2").AegisWarp2
+          if ($runVal -ne "`"$(Join-Path $testDir "App\AegisWarp.exe")`" --minimized") { throw "Unexpected Run key value: $runVal" }
+
+          $trayProc = Start-Process -FilePath (Join-Path $testDir "App\AegisWarp.exe") -ArgumentList "--minimized" -PassThru
+          Start-Sleep -Seconds 2
+          if ($trayProc.HasExited) { throw "Expected AegisWarp.exe --minimized to stay running before upgrade" }
+          $p2 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=`"$testDir`"" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Upgrade over tray process failed with exit code $($p2.ExitCode)" }
+          if (-not $trayProc.HasExited) { throw "Tray-minimized AegisWarp.exe was not terminated during upgrade" }
+
+          $p3 = Start-Process -FilePath (Join-Path $testDir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($p3.ExitCode -ne 0) { throw "Uninstall failed with exit code $($p3.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path -LiteralPath (Join-Path $testDir "App\AegisWarp.exe")) { throw "Binaries lingered after uninstall" }
+          if (Test-Path -LiteralPath $startLnk) { throw "Start Menu shortcut lingered after uninstall" }
+          if ($null -ne (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AegisWarp2" -ErrorAction SilentlyContinue)) {
+            throw "HKCU Run key AegisWarp2 lingered after uninstall"
+          }
+          if (-not (Test-Path -LiteralPath $sentinelFile)) { throw "User runtime data in %LOCALAPPDATA%\AegisWarp2 was deleted" }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AegisWarp-2-win-x64
+          path: dist/*
