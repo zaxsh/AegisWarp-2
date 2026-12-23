@@ -4,14 +4,14 @@
 
 ### Recommended: Windows `.exe` Installer
 
-Run `dist\AegisWarp-2-v2.0.0-win-x64-Setup.exe` (built by `scripts\package.ps1` using Inno Setup 6):
+Run `dist\AegisWarp-2-v2.0.1-win-x64-Setup.exe` (built by `scripts\package.ps1` using Inno Setup 6):
 
 ```powershell
 # Silent machine install (C:\Program Files\AegisWarp2 + AegisWarp2Service + boot recovery)
-.\dist\AegisWarp-2-v2.0.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS
+.\dist\AegisWarp-2-v2.0.1-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS
 
 # Silent per-user install (%LOCALAPPDATA%\Programs\AegisWarp2, no upfront elevation)
-.\dist\AegisWarp-2-v2.0.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER
+.\dist\AegisWarp-2-v2.0.1-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER
 ```
 
 - **Upgrades:** Automatically stops `AegisWarp2Service` (including elevating via UAC if a per-user install later registered the service via Connect, then restarting it post-install) and terminates tray-minimized `AegisWarp.exe` / `aegiswarp-core.exe` processes scoped strictly to the target `App\` directory before updating binaries.

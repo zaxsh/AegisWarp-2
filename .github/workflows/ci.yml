@@ -46,11 +46,11 @@ jobs:
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
-          if (-not (Test-Path -LiteralPath "dist\AegisWarp-2-v2.0.0-win-x64-Setup.exe")) { throw "Missing Setup.exe" }
-          if (-not (Test-Path -LiteralPath "dist\AegisWarp-2-v2.0.0-win-x64-portable.zip")) { throw "Missing portable ZIP" }
+          if (-not (Test-Path -LiteralPath "dist\AegisWarp-2-v2.0.1-win-x64-Setup.exe")) { throw "Missing Setup.exe" }
+          if (-not (Test-Path -LiteralPath "dist\AegisWarp-2-v2.0.1-win-x64-portable.zip")) { throw "Missing portable ZIP" }
           $sums = Get-Content dist\SHA256SUMS.txt -Raw
-          if (-not $sums.Contains("AegisWarp-2-v2.0.0-win-x64-Setup.exe")) { throw "SHA256SUMS.txt missing Setup.exe" }
-          if (-not $sums.Contains("AegisWarp-2-v2.0.0-win-x64-portable.zip")) { throw "SHA256SUMS.txt missing portable ZIP" }
+          if (-not $sums.Contains("AegisWarp-2-v2.0.1-win-x64-Setup.exe")) { throw "SHA256SUMS.txt missing Setup.exe" }
+          if (-not $sums.Contains("AegisWarp-2-v2.0.1-win-x64-portable.zip")) { throw "SHA256SUMS.txt missing portable ZIP" }
           Get-Content dist\SHA256SUMS.txt
 
       - name: Run full verification suite (C++, PE exports, Clean-Room, Go -race, .NET xUnit, PS AST, Installer)
@@ -68,7 +68,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $setup = (Resolve-Path "dist\AegisWarp-2-v2.0.0-win-x64-Setup.exe").Path
+          $setup = (Resolve-Path "dist\AegisWarp-2-v2.0.1-win-x64-Setup.exe").Path
           $testDir = Join-Path $env:RUNNER_TEMP "AegisWarp2 Smoke Dir"
           $sentinelDir = Join-Path $env:LOCALAPPDATA "AegisWarp2"
           $sentinelFile = Join-Path $sentinelDir ".ci-smoke-sentinel"

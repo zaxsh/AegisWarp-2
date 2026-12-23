@@ -2,7 +2,7 @@
 ; Compile via scripts\build-installer.ps1 or scripts\package.ps1.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0"
+  #define MyAppVersion "2.0.1"
 #endif
 #ifndef MySourceRoot
   #define MySourceRoot ".."

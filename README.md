@@ -25,14 +25,14 @@ AegisWarp-2 is a clean-sheet rewrite built around **three cleanly separated comp
 
 ## Install (Windows 10/11 x64)
 
-Download and run **`AegisWarp-2-v2.0.0-win-x64-Setup.exe`** from [GitHub Releases](https://github.com/zaxsh/AegisWarp-2/releases/latest) (or `dist\` after packaging):
+Download and run **`AegisWarp-2-v2.0.1-win-x64-Setup.exe`** from [GitHub Releases](https://github.com/zaxsh/AegisWarp-2/releases/latest) (or `dist\` after packaging):
 
 - **Standard Install (Default):** Installs to `C:\Program Files\AegisWarp2`, creates Start Menu shortcuts, and installs/starts `AegisWarp2Service` + `AegisWarp2BootRecovery` via `aegiswarp-core.exe --install-service --start`.
 - **Per-User Install:** Select "Install for me only" (or pass `/CURRENTUSER`) to install to `%LOCALAPPDATA%\Programs\AegisWarp2` without upfront admin rights (separated from runtime data in `%LOCALAPPDATA%\AegisWarp2`; the UI automatically prompts for UAC on first Connect).
-- **Silent Install:** `AegisWarp-2-v2.0.0-win-x64-Setup.exe /VERYSILENT /NORESTART` (append `/ALLUSERS` or `/CURRENTUSER`).
+- **Silent Install:** `AegisWarp-2-v2.0.1-win-x64-Setup.exe /VERYSILENT /NORESTART` (append `/ALLUSERS` or `/CURRENTUSER`).
 - **Uninstall:** Remove cleanly from Windows **Settings → Apps → Installed apps** (automatically closes tray-minimized UI, runs `aegiswarp-core.exe --uninstall-service --restore-internet` to remove `AegisWarp2Service`, boot task, WFP rules, and local Content Shield CA, removes `HKCU\...\Run\AegisWarp2`, and preserves user data directories).
 
-A portable archive (`AegisWarp-2-v2.0.0-win-x64-portable.zip`) is also produced alongside `Setup.exe` (with `installer\setup.cmd` / `installer\setup.ps1`) for manual or air-gapped deployments.
+A portable archive (`AegisWarp-2-v2.0.1-win-x64-portable.zip`) is also produced alongside `Setup.exe` (with `installer\setup.cmd` / `installer\setup.ps1`) for manual or air-gapped deployments.
 
 ## Quick Build, Test & Package
 

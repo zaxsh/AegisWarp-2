@@ -13,7 +13,7 @@ public sealed record ServiceActionResult(bool Succeeded, string Message);
 public static class ServiceHelper
 {
     public const string ServiceName = "AegisWarp2Service";
-    public const string UiVersion = "2.0.0";
+    public const string UiVersion = "2.0.1";
 
     private static readonly JsonSerializerOptions CachedJsonOptions = new()
     {

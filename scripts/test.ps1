@@ -425,7 +425,7 @@ if (Test-Path -LiteralPath $ciPath) {
     foreach ($ciToken in @(
         "if (`$trayProc.HasExited)",
         "Start Menu\Programs\AegisWarp-2\AegisWarp-2.lnk",
-        "AegisWarp-2-v2.0.0-win-x64-Setup.exe",
+        "AegisWarp-2-v2.0.1-win-x64-Setup.exe",
         "Get-ItemProperty -Path `"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run`" -Name `"AegisWarp2`""
     )) {
         if (-not $ciText.Contains($ciToken)) {

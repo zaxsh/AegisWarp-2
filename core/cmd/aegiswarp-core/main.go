@@ -17,7 +17,7 @@ import (
 
 // Build-time version variables injected via -ldflags="-X main.Version=...".
 var (
-	Version   = "2.0.0"
+	Version   = "2.0.1"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )

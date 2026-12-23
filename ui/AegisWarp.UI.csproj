@@ -8,9 +8,9 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AssemblyName>AegisWarp</AssemblyName>
     <RootNamespace>AegisWarp.UI</RootNamespace>
-    <Version>2.0.0</Version>
-    <AssemblyVersion>2.0.0.0</AssemblyVersion>
-    <FileVersion>2.0.0.0</FileVersion>
+    <Version>2.0.1</Version>
+    <AssemblyVersion>2.0.1.0</AssemblyVersion>
+    <FileVersion>2.0.1.0</FileVersion>
     <Product>AegisWarp-2</Product>
     <Company>AegisWarp Open Source</Company>
     <Description>AegisWarp-2 Privacy, Smart Routing, and DPI-Bypass Client</Description>

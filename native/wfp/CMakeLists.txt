@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(aegis_wfp VERSION 2.0.0 LANGUAGES CXX)
+project(aegis_wfp VERSION 2.0.1 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "aegis_wfp targets Windows x64 exclusively.")
