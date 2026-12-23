@@ -65,7 +65,11 @@ var offlineSeedAllowSuffix = []string{
 	"lh3.googleusercontent.com",
 	"yt3.ggpht.com",
 	"yt4.ggpht.com",
-	"jnn-pa.googleapis.com", // YouTube BotGuard attestation (blocking triggers playback error / anti-adblock!)
+	"jnn-pa.googleapis.com",        // YouTube BotGuard attestation (blocking triggers playback error / anti-adblock!)
+	"youtubei-att.googleapis.com",  // YouTube Web Integrity / BotGuard attestation
+	"waa-pa.clients6.google.com",   // Google Web App Attestation (BotGuard playback verification)
+	"s.youtube.com",                // YouTube playback stats / watch history
+	"c.youtube.com",                // YouTube video CDN redirectors (rr*---sn-*.c.youtube.com)
 
 	// Core OS / Connectivity / Messaging / Dev / Gaming
 	"msftconnecttest.com",

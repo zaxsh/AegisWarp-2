@@ -3,9 +3,11 @@
 package tun
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -61,11 +63,122 @@ type WintunDevice struct {
 }
 
 var (
-	wintunPreloadOnce sync.Once
-	wintunPreloadErr  error
-	modKernel32DLL    = windows.NewLazySystemDLL("kernel32.dll")
-	procSetDefaultDir = modKernel32DLL.NewProc("SetDefaultDllDirectories")
+	wintunPreloadOnce     sync.Once
+	wintunPreloadErr      error
+	wintunLifecycleMu     sync.Mutex
+	wintunLastClosedAt    time.Time
+	wintunPreferFreshGUID bool
+	modKernel32DLL        = windows.NewLazySystemDLL("kernel32.dll")
+	procSetDefaultDir     = modKernel32DLL.NewProc("SetDefaultDllDirectories")
 )
+
+const wintunPnPSettleDelay = 250 * time.Millisecond
+
+type wintunAdapterOps struct {
+	openAdapter   func(name string) (*wintun.Adapter, error)
+	createAdapter func(name, tunnelType string, requestedGUID *windows.GUID) (*wintun.Adapter, error)
+	closeAdapter  func(a *wintun.Adapter) error
+	settleDelay   time.Duration
+}
+
+func defaultWintunAdapterOps() wintunAdapterOps {
+	return wintunAdapterOps{
+		openAdapter:   wintun.OpenAdapter,
+		createAdapter: wintun.CreateAdapter,
+		closeAdapter: func(a *wintun.Adapter) error {
+			if a == nil {
+				return nil
+			}
+			return a.Close()
+		},
+		settleDelay: wintunPnPSettleDelay,
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func formatWintunCreateError(err error, triedFallback bool) error {
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return fmt.Errorf("wintun.CreateAdapter failed (elevation required): %w", err)
+	}
+	if triedFallback {
+		return fmt.Errorf("wintun.CreateAdapter failed (Windows PnP/Wintun driver rejected deterministic and fresh adapter GUIDs): %w", err)
+	}
+	return fmt.Errorf("wintun.CreateAdapter failed: %w", err)
+}
+
+// createAdapterWithFallback attempts to create the Wintun adapter using the deterministic GUID first
+// (keeping Windows NLA profiles stable). If Windows PnP/NDIS wedges that specific SWD\Wintun\{GUID}
+// device node (e.g. Kernel-PnP Event 411 Problem 0x1F / 0xC00002F0 -> 15s WaitForInterface timeout
+// returning ERROR_FILE_NOT_FOUND), it cleans any residual node and retries once with a fresh
+// system-assigned GUID (nil) so connectivity recovers immediately instead of looping for minutes.
+func createAdapterWithFallback(
+	ctx context.Context,
+	ops wintunAdapterOps,
+	name string,
+	tunnelType string,
+	preferredGUID *windows.GUID,
+) (*wintun.Adapter, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	settle := ops.settleDelay
+	if settle <= 0 {
+		settle = wintunPnPSettleDelay
+	}
+
+	// Clean any stale previous instance with the same name first and allow Windows PnP/NDIS to settle.
+	if existing, err := ops.openAdapter(name); err == nil && existing != nil {
+		_ = ops.closeAdapter(existing)
+		if err := sleepContext(ctx, settle); err != nil {
+			return nil, false, err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	adapter, err := ops.createAdapter(name, tunnelType, preferredGUID)
+	if err == nil {
+		return adapter, false, nil
+	}
+
+	// Permission errors will not be fixed by switching GUIDs — fail fast with an accurate elevation hint.
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) || preferredGUID == nil {
+		return nil, false, formatWintunCreateError(err, false)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, false, ctxErr
+	}
+
+	log.Printf("Wintun deterministic GUID CreateAdapter failed (%v); retrying with fresh system-assigned GUID", err)
+	if existing, openErr := ops.openAdapter(name); openErr == nil && existing != nil {
+		_ = ops.closeAdapter(existing)
+	}
+	if sleepErr := sleepContext(ctx, settle); sleepErr != nil {
+		return nil, false, sleepErr
+	}
+
+	adapter, fallbackErr := ops.createAdapter(name, tunnelType, nil)
+	if fallbackErr != nil {
+		return nil, true, formatWintunCreateError(fallbackErr, true)
+	}
+	log.Printf("Wintun adapter created via fresh system-assigned GUID fallback")
+	return adapter, true, nil
+}
 
 // HardenAndVerifyWintunDLL configures hardened DLL search directories and verifies wintun.dll
 // exists next to the executable before golang.zx2c4.com/wintun loads it.
@@ -106,6 +219,17 @@ func OpenWintunDevice(mtu int, journalPath string) (*WintunDevice, error) {
 // ::/1 + 8000::/1) is ONLY provisioned when enableIPv6 is true (preventing IPv6 blackholing on
 // IPv4-only NICs/ISPs or when BlockIPv6Leaks is active in FullAnycastPrivacy).
 func OpenWintunDeviceWithOptions(mtu int, journalPath string, enableIPv6 bool) (*WintunDevice, error) {
+	return OpenWintunDeviceContext(context.Background(), mtu, journalPath, enableIPv6)
+}
+
+// OpenWintunDeviceContext is the context-aware, serialized Wintun bring-up path used by LiveRuntimeDriver.
+func OpenWintunDeviceContext(ctx context.Context, mtu int, journalPath string, enableIPv6 bool) (*WintunDevice, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, err := HardenAndVerifyWintunDLL(); err != nil {
 		return nil, err
 	}
@@ -115,27 +239,53 @@ func OpenWintunDeviceWithOptions(mtu int, journalPath string, enableIPv6 bool) (
 		mtu = 1500
 	}
 
-	// Clean any stale previous instance with the same name first.
-	if existing, err := wintun.OpenAdapter(AdapterName); err == nil && existing != nil {
-		_ = existing.Close()
+	wintunLifecycleMu.Lock()
+	defer wintunLifecycleMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// If we just closed an adapter (e.g. rapid mode switch / reconnect), give Windows PnP/NDIS
+	// a brief teardown window before re-creating the same SWD\Wintun\{GUID} device node.
+	if !wintunLastClosedAt.IsZero() {
+		if remaining := wintunPnPSettleDelay - time.Since(wintunLastClosedAt); remaining > 0 {
+			if err := sleepContext(ctx, remaining); err != nil {
+				return nil, err
+			}
+		}
 	}
 
-	adapter, err := wintun.CreateAdapter(AdapterName, AdapterTunnelType, &adapterGUID)
+	var preferredGUID *windows.GUID = &adapterGUID
+	if wintunPreferFreshGUID {
+		preferredGUID = nil
+	}
+	adapter, usedFallback, err := createAdapterWithFallback(ctx, defaultWintunAdapterOps(), AdapterName, AdapterTunnelType, preferredGUID)
 	if err != nil {
-		return nil, fmt.Errorf("wintun.CreateAdapter failed (elevation required?): %w", err)
+		return nil, err
+	}
+	if usedFallback {
+		// Avoid repeatedly paying the 15s deterministic-GUID PnP timeout on subsequent reconnects.
+		wintunPreferFreshGUID = true
 	}
 
 	luid := winipcfg.LUID(adapter.LUID())
 	if err := configureAdapterIPAndRoutes(luid, mtu, journalPath, enableIPv6); err != nil {
 		_ = adapter.Close()
+		wintunLastClosedAt = time.Now()
 		return nil, err
 	}
 
 	session, err := adapter.StartSession(WintunRingBytes)
 	if err != nil {
 		_ = luid.FlushRoutes(windows.AF_INET)
+		_ = luid.FlushDNS(windows.AF_INET)
 		_ = luid.FlushRoutes(windows.AF_INET6)
+		_ = luid.FlushDNS(windows.AF_INET6)
+		if journalPath != "" {
+			_ = os.Remove(journalPath)
+		}
 		_ = adapter.Close()
+		wintunLastClosedAt = time.Now()
 		return nil, fmt.Errorf("wintun.StartSession failed: %w", err)
 	}
 
@@ -328,7 +478,10 @@ func (d *WintunDevice) Close() error {
 	_ = luid.FlushDNS(windows.AF_INET6)
 	var closeErr error
 	if adapter != nil {
+		wintunLifecycleMu.Lock()
 		closeErr = adapter.Close()
+		wintunLastClosedAt = time.Now()
+		wintunLifecycleMu.Unlock()
 	}
 	if journal != "" {
 		_ = os.Remove(journal)
@@ -358,6 +511,9 @@ func CleanupOrphanedAdapterAndJournal(journalPath string) (bool, error) {
 		// If wintun.dll is not staged yet, nothing to open.
 		return cleaned, nil
 	}
+	wintunLifecycleMu.Lock()
+	defer wintunLifecycleMu.Unlock()
+
 	adapter, err := wintun.OpenAdapter(AdapterName)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
@@ -371,7 +527,9 @@ func CleanupOrphanedAdapterAndJournal(journalPath string) (bool, error) {
 	_ = luid.FlushRoutes(windows.AF_INET6)
 	_ = luid.FlushDNS(windows.AF_INET6)
 	if err := adapter.Close(); err != nil {
+		wintunLastClosedAt = time.Now()
 		return cleaned, err
 	}
+	wintunLastClosedAt = time.Now()
 	return true, nil
 }

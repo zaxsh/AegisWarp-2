@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -26,9 +27,13 @@ func TestPruneYouTubeJSONStripsVideoFeedAndEnforcementAds(t *testing.T) {
 	input := `{
 		"videoDetails": {"videoId": "dQw4w9WgXcQ", "lengthSeconds": "213"},
 		"playabilityStatus": {
-			"status": "OK",
-			"errorScreen": {
-				"enforcementMessageViewModel": {"headline": "Ad blockers violate YouTube Terms of Service"}
+			"status": "OK"
+		},
+		"auxiliaryUi": {
+			"messageRenderers": {
+				"bkaEnforcementMessageViewModel": {
+					"displayType": "ENFORCEMENT_MESSAGE_VIEW_MODEL_DISPLAY_TYPE_PLAYER"
+				}
 			}
 		},
 		"adPlacements": [{"adPlacementRenderer": {"config": "preroll"}}],
@@ -58,19 +63,16 @@ func TestPruneYouTubeJSONStripsVideoFeedAndEnforcementAds(t *testing.T) {
 	}`
 
 	out, removed, changed := PruneYouTubeJSON([]byte(input))
-	if !changed || removed < 7 {
-		t.Fatalf("expected >=7 ad/enforcement entries pruned, got changed=%v removed=%d", changed, removed)
+	if !changed || removed < 5 {
+		t.Fatalf("expected >=5 ad entries pruned, got changed=%v removed=%d", changed, removed)
 	}
 	s := string(out)
 	for _, forbidden := range []string{
 		"adPlacements",
 		"playerAds",
 		"adSlots",
-		"adBreakParams",
-		"adBreakHeartbeatParams",
 		"adSlotRenderer",
 		"inFeedAdLayoutRenderer",
-		"enforcementMessageViewModel",
 		"sponsor1",
 		"sponsor2",
 	} {
@@ -83,9 +85,12 @@ func TestPruneYouTubeJSONStripsVideoFeedAndEnforcementAds(t *testing.T) {
 		"realVideo1",
 		"realVideo2",
 		"serverAbrStreamingUrl",
+		"adBreakParams",
+		"adBreakHeartbeatParams",
+		"bkaEnforcementMessageViewModel",
 	} {
 		if !strings.Contains(s, mustKeep) {
-			t.Fatalf("pruned JSON accidentally stripped legitimate field %q: %s", mustKeep, s)
+			t.Fatalf("pruned JSON accidentally stripped signed/SSDAI field %q: %s", mustKeep, s)
 		}
 	}
 }
@@ -317,7 +322,7 @@ func TestH2ColdDialCoalescingAndCATrustCache(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rt := eng.newUpstreamRoundTripper(context.Background(), "www.youtube.com", upAddr, []UpstreamDialFunc{slowDial})
+			rt := eng.newUpstreamRoundTripper(context.Background(), "www.youtube.com", upAddr, "", []UpstreamDialFunc{slowDial})
 			req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://www.youtube.com/test", nil)
 			resp, err := rt.RoundTrip(req)
 			if err != nil || resp == nil {
@@ -331,6 +336,530 @@ func TestH2ColdDialCoalescingAndCATrustCache(t *testing.T) {
 	wg.Wait()
 	if got := dialCount.Load(); got != 1 {
 		t.Fatalf("expected 1 coalesced upstream H2 dial for 8 concurrent callers, got %d", got)
+	}
+}
+
+func TestPruneYouTubeJSONModernViewModelAndSponsoredLockupCards(t *testing.T) {
+	input := `{
+		"contents": {
+			"twoColumnBrowseResultsRenderer": {
+				"tabs": [{
+					"tabRenderer": {
+						"content": {
+							"richGridRenderer": {
+								"contents": [
+									{
+										"richItemRenderer": {
+											"content": {
+												"lockupViewModel": {
+													"contentId": "organicVid1",
+													"metadata": {
+														"lockupMetadataViewModel": {
+															"title": {"content": "Organic Video"},
+															"badges": [{"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_SIMPLE", "label": "4K"}}]
+														}
+													}
+												}
+											}
+										}
+									},
+									{
+										"richItemRenderer": {
+											"content": {
+												"lockupViewModel": {
+													"contentId": "sponsoredAd1",
+													"metadata": {
+														"feedAdMetadataViewModel": {
+															"advertiserName": "Garanti BBVA",
+															"adBadge": {"adBadgeViewModel": {"label": "Sponsorlu"}}
+														}
+													}
+												}
+											}
+										}
+									},
+									{
+										"richItemRenderer": {
+											"content": {
+												"lockupViewModel": {
+													"contentId": "sponsoredAd2",
+													"metadata": {
+														"lockupMetadataViewModel": {
+															"badges": [{"badgeViewModel": {"badgeStyle": "BADGE_STYLE_TYPE_AD", "label": "Sponsorlu"}}]
+														}
+													}
+												}
+											}
+										}
+									},
+									{
+										"richSectionRenderer": {
+											"content": {
+												"brandVideoShelfRenderer": {"id": "brandShelfAd"}
+											}
+										}
+									},
+									{
+										"richGridRowRenderer": {
+											"contents": [
+												{"richItemRenderer": {"content": {"adAvatarLockupViewModel": {"id": "avatarAdOnlyRow"}}}}
+											]
+										}
+									},
+									{
+										"richItemRenderer": {
+											"content": {
+												"videoRenderer": {"videoId": "organicVid2"}
+											}
+										}
+									}
+								]
+							}
+						}
+					}
+				}]
+			}
+		}
+	}`
+
+	out, removed, changed := PruneYouTubeJSON([]byte(input))
+	if !changed || removed < 4 {
+		t.Fatalf("expected >=4 modern ad cards pruned, got changed=%v removed=%d", changed, removed)
+	}
+	s := string(out)
+	for _, forbidden := range []string{
+		"sponsoredAd1",
+		"sponsoredAd2",
+		"Garanti BBVA",
+		"feedAdMetadataViewModel",
+		"adBadgeViewModel",
+		"brandShelfAd",
+		"avatarAdOnlyRow",
+		"richGridRowRenderer",
+	} {
+		if strings.Contains(s, forbidden) {
+			t.Fatalf("pruned JSON still contains modern ad marker %q: %s", forbidden, s)
+		}
+	}
+	for _, mustKeep := range []string{"organicVid1", "Organic Video", "organicVid2", "BADGE_STYLE_TYPE_SIMPLE"} {
+		if !strings.Contains(s, mustKeep) {
+			t.Fatalf("pruned JSON stripped legitimate organic video %q: %s", mustKeep, s)
+		}
+	}
+
+	// Verify previously missed scan-token key (videoDisplayFullButtonedRenderer alone) is pruned.
+	solo := `{"items":[{"videoDisplayFullButtonedRenderer":{"title":"promo"}},{"videoRenderer":{"videoId":"keepSolo"}}]}`
+	outSolo, remSolo, chgSolo := PruneYouTubeJSON([]byte(solo))
+	if !chgSolo || remSolo == 0 || strings.Contains(string(outSolo), "videoDisplayFullButtonedRenderer") || !strings.Contains(string(outSolo), "keepSolo") {
+		t.Fatalf("failed to prune standalone videoDisplayFullButtonedRenderer: changed=%v rem=%d out=%s", chgSolo, remSolo, string(outSolo))
+	}
+}
+
+func TestFilterYouTubeHTMLMobileEscapedStringAndModernCosmeticCSS(t *testing.T) {
+	// Mobile m.youtube.com embeds ytInitialData as a single-quoted \x7b-escaped JS string.
+	html := `<!doctype html><html><head><style nonce="StyleNonce99">body{}</style>` +
+		`<script>var ytInitialData='\x7b\x22contents\x22:[\x7b\x22adSlotRenderer\x22:\x7b\x22id\x22:\x22mobAd\x22\x7d\x7d,\x7b\x22videoRenderer\x22:\x7b\x22videoId\x22:\x22mobKeep\x22,\x22title\x22:\x22a</script>b\x22\x7d\x7d]\x7d';</script>` +
+		`</head><body></body></html>`
+
+	out, removed, changed := FilterYouTubeHTML([]byte(html), "")
+	if !changed || removed < 1 {
+		t.Fatalf("expected mobile escaped ytInitialData to be pruned, got changed=%v removed=%d", changed, removed)
+	}
+	s := string(out)
+	if strings.Contains(s, "mobAd") || strings.Contains(s, "adSlotRenderer") {
+		t.Fatalf("mobile escaped ytInitialData still contains ad: %s", s)
+	}
+	if !strings.Contains(s, "mobKeep") {
+		t.Fatalf("mobile escaped ytInitialData lost organic video: %s", s)
+	}
+	if strings.Contains(s, `a</script>b`) {
+		t.Fatalf("re-encoded JS string failed to escape </script>: %s", s)
+	}
+	if !strings.Contains(s, `<style nonce="StyleNonce99">`) {
+		t.Fatalf("failed to extract CSP nonce from <style nonce=...>: %s", s)
+	}
+	for _, mustHave := range []string{
+		"ytd-rich-item-renderer:has(feed-ad-metadata-view-model)",
+		"yt-lockup-view-model:has(.yt-badge-shape--ad)",
+		"ad-slot-renderer",
+	} {
+		if !strings.Contains(s, mustHave) {
+			t.Fatalf("modern cosmetic CSS missing %q", mustHave)
+		}
+	}
+	// Anti-adblock undetectability invariant: generic bait classes AND YouTube's kevlar_base
+	// yHN/xUv DOM bait targets (#player-ads, #masthead-ad, ytd-enforcement-message-view-model)
+	// MUST NEVER be hidden via CSS.
+	for _, forbiddenBait := range []string{
+		".adsbox",
+		".ad-banner",
+		".adsbygoogle",
+		"#player-ads",
+		"#masthead-ad",
+		"ytd-enforcement-message-view-model",
+	} {
+		if strings.Contains(youtubeCosmeticCSS, forbiddenBait) {
+			t.Fatalf("cosmetic CSS contains detectable bait selector %q", forbiddenBait)
+		}
+	}
+
+	// Verify HTML path classifier strips zstd on non-standard YouTube HTML paths while skipping static assets.
+	if !isLikelyYouTubeHTMLPath(http.MethodGet, "/gaming", "*/*") || !isLikelyYouTubeHTMLPath(http.MethodGet, "/tv", "*/*") {
+		t.Fatal("expected /gaming and /tv to be classified as filterable HTML paths")
+	}
+	if isLikelyYouTubeHTMLPath(http.MethodGet, "/s/player/abc/base.js", "*/*") || isLikelyYouTubeHTMLPath(http.MethodGet, "/favicon.ico", "*/*") {
+		t.Fatal("static assets must not be classified as HTML paths")
+	}
+}
+
+func TestH2PoolSurvivesClientStreamCancellation(t *testing.T) {
+	ca, err := NewInMemoryCA()
+	if err != nil {
+		t.Fatalf("NewInMemoryCA: %v", err)
+	}
+
+	slowStarted := make(chan struct{}, 2)
+	releaseSlow := make(chan struct{})
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cancel-me":
+			select {
+			case slowStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		case "/sibling":
+			select {
+			case slowStarted <- struct{}{}:
+			default:
+			}
+			<-releaseSlow
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("sibling-ok"))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("warm"))
+		}
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+	upAddr := strings.TrimPrefix(upstream.URL, "https://")
+
+	ns := dns.NewNetShield(config.NetShieldMalwareAdsAndTrackers)
+	eng := NewEngine(config.DefaultSettings().ContentShield, ns, nil)
+	eng.SetCertAuthority(ca)
+	eng.SetUpstreamTLSForTesting(&tls.Config{InsecureSkipVerify: true})
+
+	var dials atomic.Int32
+	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return net.Dial(network, upAddr)
+	}
+	rt := eng.newUpstreamRoundTripper(context.Background(), "www.youtube.com", upAddr, "", []UpstreamDialFunc{dialFn})
+
+	// 1. Warm the shared HTTP/2 connection.
+	warmReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://www.youtube.com/warm", nil)
+	warmResp, err := rt.RoundTrip(warmReq)
+	if err != nil {
+		t.Fatalf("warm RoundTrip failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, warmResp.Body)
+	warmResp.Body.Close()
+
+	// 2. Launch a sibling stream and a client-canceled stream concurrently on the SAME pooled conn.
+	siblingErr := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://www.youtube.com/sibling", nil)
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			siblingErr <- err
+			return
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(b) != "sibling-ok" {
+			siblingErr <- io.ErrUnexpectedEOF
+			return
+		}
+		siblingErr <- nil
+	}()
+
+	cancelCtx, cancelReq := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(cancelCtx, http.MethodGet, "https://www.youtube.com/cancel-me", nil)
+		_, err := rt.RoundTrip(req)
+		cancelDone <- err
+	}()
+
+	// Wait until both streams are active upstream, then cancel ONE stream.
+	<-slowStarted
+	<-slowStarted
+	cancelReq()
+	<-cancelDone
+	close(releaseSlow)
+
+	if err := <-siblingErr; err != nil {
+		t.Fatalf("client cancellation tore down shared HTTP/2 connection for sibling stream: %v", err)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected shared HTTP/2 connection to remain pooled (1 dial total), got %d dials", got)
+	}
+}
+
+func TestYouTubePlaybackIntegrityAndUnknownLengthH2PostRetry(t *testing.T) {
+	// 1. Playback attestation, tracking, and Innertube ad_break (which is pruned upstream with
+	//    genuine responseContext) MUST pass through HandleFirstPartyYouTubeAdPath untouched.
+	for _, mustPass := range []string{
+		"/api/stats/atr?ns=yt&ver=2",
+		"/ptracking?html5=1&video_id=abc",
+		"/api/stats/watchtime?docid=abc",
+		"/api/stats/playback?docid=abc",
+		"/api/stats/qoe?docid=abc",
+		"/youtubei/v1/att/get",
+		"/youtubei/v1/player/ad_break",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://www.youtube.com"+mustPass, nil)
+		if handled, _ := HandleFirstPartyYouTubeAdPath(rec, req); handled {
+			t.Fatalf("expected playback-integrity path %s to pass through untouched, but it was intercepted locally", mustPass)
+		}
+	}
+	if !IsYouTubeJSONEndpoint("/youtubei/v1/player/ad_break") || !IsYouTubeJSONEndpoint("/youtubei/v1/ad_break") {
+		t.Fatal("expected ad_break Innertube endpoints to be pruned via IsYouTubeJSONEndpoint")
+	}
+	for _, mustIntercept := range []string{
+		"/pagead/id",
+		"/api/stats/ads",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "https://www.youtube.com"+mustIntercept, nil)
+		if handled, _ := HandleFirstPartyYouTubeAdPath(rec, req); !handled {
+			t.Fatalf("expected ad-only path %s to be handled locally", mustIntercept)
+		}
+	}
+
+	// 2. Passive shield script must guard SSAP/SABR main videos, support 3037019 recovery, and avoid monkey-patching.
+	if !strings.Contains(youtubePassiveShieldJS, "v.readyState>=2") ||
+		!strings.Contains(youtubePassiveShieldJS, "v.duration<=180") ||
+		!strings.Contains(youtubePassiveShieldJS, "support.google.com/youtube/answer/3037019") ||
+		!strings.Contains(youtubePassiveShieldJS, "SSAP, AD") {
+		t.Fatalf("passive shield script missing SSAP/3037019 recovery guards: %s", youtubePassiveShieldJS)
+	}
+
+	// 3. Attestation, CDN redirect, and playback stats domains must stay allowlisted in NetShield even if added to a feed.
+	ns := dns.NewNetShield(config.NetShieldMalwareAdsAndTrackers)
+	ns.Insert("waa-pa.clients6.google.com", dns.CategoryTracker)
+	ns.Insert("youtubei-att.googleapis.com", dns.CategoryTracker)
+	ns.Insert("s.youtube.com", dns.CategoryTracker)
+	ns.Insert("c.youtube.com", dns.CategoryAdvertisement)
+	for _, protected := range []string{
+		"waa-pa.clients6.google.com",
+		"youtubei-att.googleapis.com",
+		"s.youtube.com",
+		"jnn-pa.googleapis.com",
+		"rr3---sn-nv47lnsy.c.youtube.com",
+	} {
+		if blk, cat := ns.CheckBlocked(protected); blk {
+			t.Fatalf("expected %s to remain protected by NetShield allowlist, got blocked as %s", protected, cat)
+		}
+	}
+
+	// 4. Streaming HTTP/2 POST /youtubei/v1/player (ContentLength == -1) MUST transparently retry on
+	//    a stale/closed pooled H2 connection instead of returning 502 Bad Gateway!
+	ca, err := NewInMemoryCA()
+	if err != nil {
+		t.Fatalf("NewInMemoryCA: %v", err)
+	}
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/youtubei/v1/player" {
+			if !strings.Contains(string(body), `"videoId":"retryOK"`) {
+				http.Error(w, "missing POST body on retry", http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"videoDetails":{"videoId":"retryOK"},"adPlacements":[{"p":1}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+	upAddr := strings.TrimPrefix(upstream.URL, "https://")
+
+	eng := NewEngine(config.DefaultSettings().ContentShield, ns, nil)
+	eng.SetCertAuthority(ca)
+	eng.SetUpstreamTLSForTesting(&tls.Config{InsecureSkipVerify: true})
+
+	var upstreamConns sync.Mutex
+	var firstRawConn net.Conn
+	var dialCount atomic.Int32
+	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		n := dialCount.Add(1)
+		c, dErr := net.Dial(network, upAddr)
+		if dErr == nil && n == 1 {
+			upstreamConns.Lock()
+			firstRawConn = c
+			upstreamConns.Unlock()
+		}
+		return c, dErr
+	}
+
+	cClient, cServer := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go eng.HandleYouTubeTLS(ctx, cServer, "www.youtube.com", upAddr, "", dialFn)
+
+	h2Client := &http.Client{
+		Transport: &http2.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+				tc := tls.Client(cClient, &tls.Config{
+					ServerName: "www.youtube.com",
+					RootCAs:    ca.RootCertPool(),
+					NextProtos: []string{"h2"},
+				})
+				if err := tc.HandshakeContext(ctx); err != nil {
+					return nil, err
+				}
+				return tc, nil
+			},
+		},
+	}
+
+	// Warm pooled H2 connection.
+	warmResp, err := h2Client.Get("https://www.youtube.com/warm")
+	if err != nil {
+		t.Fatalf("warm GET failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, warmResp.Body)
+	warmResp.Body.Close()
+
+	// Kill the pooled upstream TCP socket to simulate an idle GFE GOAWAY/reset.
+	upstreamConns.Lock()
+	if firstRawConn != nil {
+		_ = firstRawConn.Close()
+	}
+	upstreamConns.Unlock()
+	time.Sleep(20 * time.Millisecond)
+
+	// Send an HTTP/2 POST with ContentLength == -1 (chunked/streamed body via io.Pipe).
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte(`{"videoId":"retryOK"}`))
+		_ = pw.Close()
+	}()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://www.youtube.com/youtubei/v1/player", pr)
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := h2Client.Do(req)
+	if err != nil {
+		t.Fatalf("streamed POST /youtubei/v1/player failed after stale H2 eviction: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 after transparent stale-H2 retry, got HTTP %d body=%q", resp.StatusCode, string(respBody))
+	}
+	if strings.Contains(string(respBody), "adPlacements") || !strings.Contains(string(respBody), "retryOK") {
+		t.Fatalf("unexpected retried player JSON: %s", string(respBody))
+	}
+	if dialCount.Load() < 2 {
+		t.Fatalf("expected fresh upstream redial on stale H2 conn, got %d dial(s)", dialCount.Load())
+	}
+}
+
+func TestYouTubeAntiAdblockUnplayable3037019TransparentRecovery(t *testing.T) {
+	unplayable3037019 := `{"playabilityStatus":{"status":"UNPLAYABLE","errorScreen":{"playerErrorMessageRenderer":{"reason":{"simpleText":"Bir hata oluştu. Lütfen daha sonra tekrar deneyin."},"subreason":{"runs":[{"text":"282054944"},{"navigationEndpoint":{"urlEndpoint":{"url":"https://support.google.com/youtube/answer/3037019"}}}]}}}}}`
+	captchaUnplayable := `{"playabilityStatus":{"status":"UNPLAYABLE","errorScreen":{"playerErrorMessageRenderer":{"playerCaptchaViewModel":{},"subreason":{"runs":[{"navigationEndpoint":{"urlEndpoint":{"url":"https://support.google.com/youtube/answer/3037019"}}}]}}}}}`
+	normalOK := `{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"zokvi67Yko0"}}`
+
+	if !IsYouTubeAntiAdblockUnplayable([]byte(unplayable3037019)) {
+		t.Fatal("expected UNPLAYABLE + answer/3037019 payload to be detected")
+	}
+	if IsYouTubeAntiAdblockUnplayable([]byte(captchaUnplayable)) {
+		t.Fatal("must NEVER treat a CAPTCHA challenge as anti-adblock UNPLAYABLE")
+	}
+	if IsYouTubeAntiAdblockUnplayable([]byte(normalOK)) {
+		t.Fatal("healthy OK response must not be classified as UNPLAYABLE")
+	}
+
+	// End-to-end HTTP/2 test: upstream returns UNPLAYABLE (3037019) for default and CHANNEL requests,
+	// then succeeds on strategy 2 (params=oAEBogYBLg). Proxy must transparently recover and return
+	// HTTP 200 status=OK with adPlacements pruned!
+	ca, err := NewInMemoryCA()
+	if err != nil {
+		t.Fatalf("NewInMemoryCA: %v", err)
+	}
+	var attempts atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sBody := string(body)
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		if strings.Contains(sBody, `"params":"oAEBogYBLg"`) && strings.Contains(sBody, "#reloadxhr") {
+			_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"zokvi67Yko0"},"streamingData":{"serverAbrStreamingUrl":"https://rr1---sn-test.googlevideo.com/videoplayback"},"adPlacements":[{"p":1}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(unplayable3037019))
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+	upAddr := strings.TrimPrefix(upstream.URL, "https://")
+
+	ns := dns.NewNetShield(config.NetShieldMalwareAdsAndTrackers)
+	eng := NewEngine(config.DefaultSettings().ContentShield, ns, nil)
+	eng.SetCertAuthority(ca)
+	eng.SetUpstreamTLSForTesting(&tls.Config{InsecureSkipVerify: true})
+
+	cClient, cServer := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go eng.HandleYouTubeTLS(ctx, cServer, "www.youtube.com", upAddr, "", func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return net.Dial(network, upAddr)
+	})
+
+	h2Client := &http.Client{
+		Transport: &http2.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+				tc := tls.Client(cClient, &tls.Config{
+					ServerName: "www.youtube.com",
+					RootCAs:    ca.RootCertPool(),
+					NextProtos: []string{"h2"},
+				})
+				if err := tc.HandshakeContext(ctx); err != nil {
+					return nil, err
+				}
+				return tc, nil
+			},
+		},
+	}
+
+	reqBody := `{"videoId":"zokvi67Yko0","context":{"client":{"clientName":"WEB","clientVersion":"2.20261210"}},"playbackContext":{"contentPlaybackContext":{"referer":"https://www.youtube.com/watch?v=zokvi67Yko0"}}}`
+	resp, err := h2Client.Post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("POST /youtubei/v1/player failed: %v", err)
+	}
+	respBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	respStr := string(respBytes)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 after transparent UNPLAYABLE recovery, got %d", resp.StatusCode)
+	}
+	if !strings.Contains(respStr, `"status":"OK"`) || !strings.Contains(respStr, "serverAbrStreamingUrl") {
+		t.Fatalf("expected recovered playable OK response, got: %s", respStr)
+	}
+	if strings.Contains(respStr, "adPlacements") || strings.Contains(respStr, "UNPLAYABLE") {
+		t.Fatalf("recovered response still contained ads or UNPLAYABLE: %s", respStr)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 upstream attempts (default -> channel -> oaeb), got %d", got)
 	}
 }
 
@@ -454,6 +983,45 @@ func TestLiveYouTubeContentShieldAndPublicFeeds(t *testing.T) {
 	} {
 		if blk, _ := ns.CheckBlocked(mustBlock); !blk {
 			t.Fatalf("expected %s to be blocked after loading live feeds!", mustBlock)
+		}
+	}
+}
+
+func TestUpstreamPoolKeyIsolatesPoliciesAndCoalescesLeaderFailure(t *testing.T) {
+	eng := NewEngine(config.DefaultSettings().ContentShield, nil, nil)
+	rtDirect := eng.newUpstreamRoundTripper(context.Background(), "www.youtube.com", "198.51.100.10:443", "SmartHybrid|Direct|true|true|true", nil)
+	rtTunnel := eng.newUpstreamRoundTripper(context.Background(), "www.youtube.com", "198.51.100.10:443", "SmartHybrid|AnycastTunnel|true|true|true", nil)
+	if rtDirect.poolKey == rtTunnel.poolKey {
+		t.Fatalf("expected distinct pool keys for different route policies, both got %q", rtDirect.poolKey)
+	}
+
+	var dials atomic.Int32
+	failDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		return nil, errors.New("upstream unreachable")
+	}
+	rt := eng.newUpstreamRoundTripper(context.Background(), "www.youtube.com", "198.51.100.10:443", "SmartHybrid|Direct|true|false|false", []UpstreamDialFunc{failDial})
+
+	const n = 5
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://www.youtube.com/", nil)
+			_, errs[idx] = rt.RoundTrip(req)
+		}(i)
+	}
+	wg.Wait()
+
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected coalesced waiters to share 1 failed leader dial (no thundering herd), got %d dials", got)
+	}
+	for i, err := range errs {
+		if err == nil {
+			t.Fatalf("expected request %d to fail with leader error", i)
 		}
 	}
 }

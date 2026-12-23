@@ -64,6 +64,7 @@ const (
 	WeightEndpoint    uint8 = 13
 	WeightDNSResolver uint8 = 10
 	WeightBlockOutDNS uint8 = 8
+	WeightLAN         uint8 = 6
 	WeightBlockIPv6   uint8 = 2
 	WeightBlockAll    uint8 = 1
 )
@@ -221,7 +222,42 @@ type Engine struct {
 	pDryRunPolicy          *windows.Proc
 }
 
+func isProcessElevated() bool {
+	tok := windows.GetCurrentProcessToken()
+	return tok.IsElevated()
+}
+
+func validateEnvDLLPath(raw string) (string, error) {
+	if raw == "" {
+		return "", ErrDLLNotFound
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: invalid NUL byte in path", ErrDLLNotFound)
+	}
+	// Reject UNC and Win32 device paths.
+	if strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, `//`) {
+		return "", fmt.Errorf("%w: UNC/device paths are not allowed", ErrDLLNotFound)
+	}
+	cleaned := filepath.Clean(raw)
+	if len(cleaned) < 3 || !((cleaned[0] >= 'a' && cleaned[0] <= 'z') || (cleaned[0] >= 'A' && cleaned[0] <= 'Z')) || cleaned[1] != ':' || (cleaned[2] != '\\' && cleaned[2] != '/') {
+		return "", fmt.Errorf("%w: AEGISWARP_WFP_DLL must be a local absolute path", ErrDLLNotFound)
+	}
+	if !strings.EqualFold(filepath.Base(cleaned), "aegis_wfp.dll") {
+		return "", fmt.Errorf("%w: AEGISWARP_WFP_DLL must reference aegis_wfp.dll", ErrDLLNotFound)
+	}
+	fi, err := os.Lstat(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() || (fi.Mode()&os.ModeSymlink != 0) {
+		return "", fmt.Errorf("%w: AEGISWARP_WFP_DLL must be a regular non-symlink file", ErrDLLNotFound)
+	}
+	return cleaned, nil
+}
+
 // ResolveDLLPath locates aegis_wfp.dll strictly next to the running binary (or explicit override).
+// In elevated/SYSTEM processes, AEGISWARP_WFP_DLL is ignored to prevent DLL hijacking via
+// inherited or attacker-supplied environment variables.
 func ResolveDLLPath(explicitPath string) (string, error) {
 	if strings.TrimSpace(explicitPath) != "" {
 		if _, err := os.Stat(explicitPath); err == nil {
@@ -229,9 +265,11 @@ func ResolveDLLPath(explicitPath string) (string, error) {
 		}
 		return "", fmt.Errorf("%w: %s", ErrDLLNotFound, explicitPath)
 	}
-	if env := strings.TrimSpace(os.Getenv("AEGISWARP_WFP_DLL")); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env, nil
+	if !isProcessElevated() {
+		if env := strings.TrimSpace(os.Getenv("AEGISWARP_WFP_DLL")); env != "" {
+			if valid, err := validateEnvDLLPath(env); err == nil {
+				return valid, nil
+			}
 		}
 	}
 	exe, err := os.Executable()

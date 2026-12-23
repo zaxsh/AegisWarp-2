@@ -14,10 +14,11 @@
 | :---: | :--- | :---: | :--- |
 | **16** | `ALE_AUTH_CONNECT_V4/V6` | Permit | Exact `aegiswarp-core.exe` application ID (`FwpmGetAppIdFromFileName0`) so daemon egress never deadlocks. |
 | **15** | `ALE_AUTH_CONNECT_V4/V6` + `RECV_ACCEPT_V6` | Permit | Loopback (`127.0.0.0/8`, `::1/128`), DHCP (`UDP 68->67`, `UDP 546->547`), and active Wintun interface LUID. |
-| **14** | `ALE_AUTH_CONNECT_V4` (+ V6 if IPv6 allowed) | Permit | Optional LAN permit (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `224.0.0.251/32`, plus `fe80::/10` if IPv6 allowed) **and** Split-Tunnel `Exclude` AppID permits (`PermitSplitExcludeV4`, plus `V6` if IPv6 allowed; stale/missing split-exclude paths are gracefully skipped while Weight 16 remains strictly fail-closed). |
+| **14** | `ALE_AUTH_CONNECT_V4` (+ V6 if IPv6 allowed) | Permit | Split-Tunnel `Exclude` AppID permits (`PermitSplitExcludeV4`, plus `V6` if IPv6 allowed; stale/missing split-exclude paths are gracefully skipped while Weight 16 remains strictly fail-closed). |
 | **13** | `ALE_AUTH_CONNECT_V4/V6` | Permit | Active primary **and** pre-warmed secondary tunnel endpoint exact IP + port + protocol (enables zero-drop sub-second failover). |
 | **10** | `ALE_AUTH_CONNECT_V4/V6` | Permit | Narrow custom DNS resolver permits: **strictly TCP/53 and UDP/53 ONLY** (never `port=0` / wildcard), emitted in live `FullAnycastPrivacy` only when plain-UDP DNS (`Protocol == UDP`) is explicitly configured (physical-NIC ISP DNS servers are never globally permitted). **Zero IPv6 resolver permits when `blockIpv6Leaks == true`**. |
 | **8** | `ALE_AUTH_CONNECT_V4/V6` | Block | Outside DNS block (`remotePort == 53`, TCP & UDP), omitting `FWPM_CONDITION_IP_REMOTE_ADDRESS` for `/0` safety. |
+| **6** | `ALE_AUTH_CONNECT_V4` (+ V6 if IPv6 allowed) | Permit | Optional LAN permit (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `224.0.0.251/32`, plus `fe80::/10` if IPv6 allowed), placed strictly below Weight 8 so `allowLan=1` never leaks plaintext port-53 DNS to LAN resolvers (explicit Weight 10 DNS resolvers remain permitted). |
 | **2** | `ALE_AUTH_CONNECT_V6` + `RECV_ACCEPT_V6` | Block | Global IPv6 leak block when `blockIpv6Leaks == true` (omits remote IP condition). |
 | **1** | `ALE_AUTH_CONNECT_V4/V6` | Block | Catch-all outbound fail-closed block (omits remote IP condition). |
 

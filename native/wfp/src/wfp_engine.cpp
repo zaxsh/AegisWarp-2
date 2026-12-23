@@ -271,37 +271,9 @@ int32_t BuildPlannedRules(const AegisWfpPolicy& policy, std::vector<InternalRule
     }
 
     // -------------------------------------------------------------------------
-    // Weight 14: Optional LAN permit (RFC1918, APIPA, mDNS) + Split-Exclude apps
+    // Weight 14: Split-Exclude apps (LAN permits are emitted at Weight 6 below Weight 8
+    //            BlockOutsideDns so allowLan=1 cannot bypass port-53 DNS leak blocking!)
     // -------------------------------------------------------------------------
-    if (allowLan) {
-        auto lan10 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN_AND_SPLIT, "PermitLan10");
-        SetRemoteIpv4(lan10, 10, 0, 0, 0, 8);
-        outRules.push_back(std::move(lan10));
-
-        auto lan172 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN_AND_SPLIT, "PermitLan172");
-        SetRemoteIpv4(lan172, 172, 16, 0, 0, 12);
-        outRules.push_back(std::move(lan172));
-
-        auto lan192 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN_AND_SPLIT, "PermitLan192");
-        SetRemoteIpv4(lan192, 192, 168, 0, 0, 16);
-        outRules.push_back(std::move(lan192));
-
-        auto apipa = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN_AND_SPLIT, "PermitApipa");
-        SetRemoteIpv4(apipa, 169, 254, 0, 0, 16);
-        outRules.push_back(std::move(apipa));
-
-        auto mdns = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN_AND_SPLIT, "PermitMdnsV4");
-        SetRemoteIpv4(mdns, 224, 0, 0, 251, 32);
-        outRules.push_back(std::move(mdns));
-
-        if (!blockIpv6) {
-            constexpr uint8_t kLinkLocalV6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-            auto ll6 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V6, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN_AND_SPLIT, "PermitLanLinkLocalV6");
-            SetRemoteIpv6(ll6, kLinkLocalV6, 10);
-            outRules.push_back(std::move(ll6));
-        }
-    }
-
     if (policy.splitTunnelMode == AEGIS_SPLIT_EXCLUDE && policy.splitAppPaths != nullptr) {
         for (uint32_t i = 0; i < policy.splitAppPathCount; ++i) {
             const wchar_t* path = policy.splitAppPaths[i];
@@ -415,6 +387,41 @@ int32_t BuildPlannedRules(const AegisWfpPolicy& policy, std::vector<InternalRule
         blkTcp6.planned.protocol = AEGIS_PROTO_TCP;
         blkTcp6.planned.remotePort = 53;
         outRules.push_back(std::move(blkTcp6));
+    }
+
+    // -------------------------------------------------------------------------
+    // Weight 6: Optional LAN permit (RFC1918, APIPA, mDNS, link-local IPv6).
+    //           Placed strictly BELOW Weight 8 BlockOutsideDns so allowLan=1 never
+    //           permits plaintext port-53 DNS leaks to LAN resolvers, while explicit
+    //           Weight 10 DNS resolver permits still allow a user-chosen LAN resolver.
+    // -------------------------------------------------------------------------
+    if (allowLan) {
+        auto lan10 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN, "PermitLan10");
+        SetRemoteIpv4(lan10, 10, 0, 0, 0, 8);
+        outRules.push_back(std::move(lan10));
+
+        auto lan172 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN, "PermitLan172");
+        SetRemoteIpv4(lan172, 172, 16, 0, 0, 12);
+        outRules.push_back(std::move(lan172));
+
+        auto lan192 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN, "PermitLan192");
+        SetRemoteIpv4(lan192, 192, 168, 0, 0, 16);
+        outRules.push_back(std::move(lan192));
+
+        auto apipa = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN, "PermitApipa");
+        SetRemoteIpv4(apipa, 169, 254, 0, 0, 16);
+        outRules.push_back(std::move(apipa));
+
+        auto mdns = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V4, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN, "PermitMdnsV4");
+        SetRemoteIpv4(mdns, 224, 0, 0, 251, 32);
+        outRules.push_back(std::move(mdns));
+
+        if (!blockIpv6) {
+            constexpr uint8_t kLinkLocalV6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            auto ll6 = MakeBaseRule(AEGIS_LAYER_ALE_AUTH_CONNECT_V6, AEGIS_ACTION_PERMIT, AEGIS_WEIGHT_LAN, "PermitLanLinkLocalV6");
+            SetRemoteIpv6(ll6, kLinkLocalV6, 10);
+            outRules.push_back(std::move(ll6));
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -904,27 +911,9 @@ AEGIS_WFP_API int32_t AEGIS_WFP_CALL AegisWfpApplyPolicy(const AegisWfpPolicy* p
     const bool isPermanent = (policy->killSwitchMode == AEGIS_KS_PERMANENT);
     uint32_t totalRemoved = 0;
 
-    // 4. Switching to Dynamic MUST explicitly remove any lingering Permanent filters first.
-    if (!isPermanent) {
-        uint32_t removedPerm = 0;
-        int32_t permRc = RemovePermanentLocked(st, &removedPerm);
-        if (permRc != AEGIS_WFP_OK) {
-            if (outResult) {
-                outResult->win32Error = st.lastWin32Error;
-            }
-            return permRc;
-        }
-        totalRemoved += removedPerm;
-    } else {
-        // Switching to Permanent closes any active Dynamic session to avoid overlapping filters.
-        if (st.dynamicSession != nullptr) {
-            FwpmEngineClose0(st.dynamicSession);
-            st.dynamicSession = nullptr;
-            st.dynamicFilterCount = 0;
-        }
-    }
-
-    // 5. Open WFP engine session (Dynamic keeps handle alive; Permanent persists across handle close).
+    // 4. Open target WFP engine session FIRST and commit the new sublayer BEFORE removing
+    //    the old mode's filters/session so Dynamic <-> Permanent transitions never open a
+    //    fail-open window if engine open, app-ID lookup, or transaction commit fails.
     HANDLE engine = nullptr;
     bool ownsNewHandle = false;
 
@@ -1021,12 +1010,32 @@ AEGIS_WFP_API int32_t AEGIS_WFP_CALL AegisWfpApplyPolicy(const AegisWfpPolicy* p
         return errCode;
     }
 
+    // 6. Commit succeeded: now safely retire the previous mode's sublayer/session with zero gap.
     if (isPermanent) {
         FwpmEngineClose0(engine);
         st.permanentFilterCount = added;
+        if (st.dynamicSession != nullptr) {
+            totalRemoved += st.dynamicFilterCount;
+            FwpmEngineClose0(st.dynamicSession);
+            st.dynamicSession = nullptr;
+            st.dynamicFilterCount = 0;
+        }
     } else {
         st.dynamicSession = engine;
         st.dynamicFilterCount = added;
+        uint32_t removedPerm = 0;
+        int32_t permRc = RemovePermanentLocked(st, &removedPerm);
+        if (permRc != AEGIS_WFP_OK) {
+            if (outResult) {
+                outResult->appliedRuleCount = added;
+                outResult->removedRuleCount = totalRemoved;
+                outResult->sublayerWeight = sublayerWeight;
+                outResult->win32Error = st.lastWin32Error;
+                outResult->isPermanent = 0u;
+            }
+            return permRc;
+        }
+        totalRemoved += removedPerm;
     }
 
     ClearErrorLocked(st);

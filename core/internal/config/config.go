@@ -265,6 +265,17 @@ func (s *Settings) ValidateAndNormalize() error {
 	if len(s.Profiles) == 0 {
 		s.Profiles = DefaultSettings().Profiles
 	}
+	for i := range s.Profiles {
+		if strings.TrimSpace(s.Profiles[i].RawConfigPath) == "" {
+			s.Profiles[i].RawConfigPath = ""
+			continue
+		}
+		cleaned, err := ValidateWireGuardConfigPath(s.Profiles[i].RawConfigPath)
+		if err != nil {
+			return fmt.Errorf("profile %q invalid raw_config_path: %w", s.Profiles[i].ID, err)
+		}
+		s.Profiles[i].RawConfigPath = cleaned
+	}
 	if s.ActiveProfileID == "" {
 		s.ActiveProfileID = s.Profiles[0].ID
 	}
@@ -281,6 +292,34 @@ func (s *Settings) ValidateAndNormalize() error {
 		s.CustomDirectDomains = []string{}
 	}
 	return nil
+}
+
+// ValidateWireGuardConfigPath verifies that a BYO WireGuard/AmneziaWG profile path refers to
+// a local absolute .conf file (blocking UNC paths, Win32 device paths, relative paths, control
+// bytes, and arbitrary non-.conf files from being opened by the elevated/SYSTEM service).
+func ValidateWireGuardConfigPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("path is empty")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 {
+			return "", errors.New("path contains invalid control character")
+		}
+	}
+	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
+		return "", errors.New("UNC and device paths are not allowed")
+	}
+	cleaned := filepath.Clean(trimmed)
+	if len(cleaned) < 3 ||
+		!((cleaned[0] >= 'a' && cleaned[0] <= 'z') || (cleaned[0] >= 'A' && cleaned[0] <= 'Z')) ||
+		cleaned[1] != ':' || (cleaned[2] != '\\' && cleaned[2] != '/') {
+		return "", errors.New("path must be a local absolute drive path")
+	}
+	if !strings.EqualFold(filepath.Ext(cleaned), ".conf") {
+		return "", errors.New("file must have a .conf extension")
+	}
+	return cleaned, nil
 }
 
 // DataDir returns the canonical AegisWarp-2 data directory.

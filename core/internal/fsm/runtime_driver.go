@@ -28,6 +28,7 @@ import (
 // Engine B (WireGuard/WARP) + Engine C (Smart Router) + Component 1 (aegis_wfp.dll).
 type LiveRuntimeDriver struct {
 	mu           sync.Mutex
+	startMu      sync.Mutex
 	dataDir      string
 	serviceMode  bool
 	logger       *logging.RingLogger
@@ -36,6 +37,7 @@ type LiveRuntimeDriver struct {
 	shieldEngine *shield.Engine
 	tunnelEngine *tunnel.Engine
 	wfpEngine    wfp.Controller
+	openWintunFn func(ctx context.Context, mtu int, journalPath string, enableIPv6 bool) (*tun.WintunDevice, error)
 
 	activeIfIdx  atomic.Uint32
 	activeIfIdx6 atomic.Uint32
@@ -285,14 +287,39 @@ func wgPrefetchKey(s config.Settings) string {
 }
 
 func (d *LiveRuntimeDriver) StartDataPlane(ctx context.Context, settings config.Settings, probe ConnectOutcome) (ConnectOutcome, error) {
+	// Strictly serialize data-plane bring-up so overlapping mode switches / reconnects
+	// never call Wintun CreateAdapter or tunnelEngine.Start concurrently.
+	d.startMu.Lock()
+	defer d.startMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return probe, err
+	}
+
+	// Ensure any lingering previous TUN / netstack is cleanly torn down before bringing up a new one.
 	d.mu.Lock()
+	staleNS := d.netstack
+	staleDev := d.wintunDev
+	d.netstack = nil
+	d.wintunDev = nil
 	nic := d.nicInfo
 	sh := d.shieldEngine
 	prefetched := d.prefetchedWG
 	prefetchedKey := d.prefetchedWGKey
 	d.prefetchedWG = nil
 	d.prefetchedWGKey = ""
+	openWintun := d.openWintunFn
 	d.mu.Unlock()
+
+	if staleNS != nil {
+		staleNS.Close()
+	}
+	if staleDev != nil {
+		_ = staleDev.Close()
+	}
+	if openWintun == nil {
+		openWintun = tun.OpenWintunDeviceContext
+	}
 
 	d.updateProcLookupFlags(settings)
 
@@ -436,11 +463,21 @@ func (d *LiveRuntimeDriver) StartDataPlane(ctx context.Context, settings config.
 		d.logger.Info("tun", "Wintun configured IPv4-only (physical IPv6=%v, mode=%s, block_ipv6_leaks=%v)", nic.HasGlobalIPv6, settings.Mode, settings.BlockIPv6Leaks)
 	}
 
+	if err := ctx.Err(); err != nil {
+		d.tunnelEngine.Stop()
+		return out, err
+	}
+
 	journalPath := filepath.Join(d.dataDir, "route_journal.json")
-	dev, err := tun.OpenWintunDeviceWithOptions(tunMTU, journalPath, enableTUNIPv6)
+	dev, err := openWintun(ctx, tunMTU, journalPath, enableTUNIPv6)
 	if err != nil {
 		d.tunnelEngine.Stop()
 		return out, fmt.Errorf("Wintun L3 bring-up failed: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = dev.Close()
+		d.tunnelEngine.Stop()
+		return out, err
 	}
 	ns, err := tun.NewNetstack(tunMTU, d.smartRouter, d.logger)
 	if err != nil {
@@ -452,15 +489,32 @@ func (d *LiveRuntimeDriver) StartDataPlane(ctx context.Context, settings config.
 	ns.AttachDevice(context.Background(), dev)
 
 	d.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		d.mu.Unlock()
+		ns.Close()
+		_ = dev.Close()
+		d.tunnelEngine.Stop()
+		return out, err
+	}
 	d.wintunDev = dev
 	d.netstack = ns
 	d.mu.Unlock()
 
 	// 3. Apply WFP Kill Switch (FullAnycastPrivacy only; purge permanent filters in other modes).
+	// Re-check ctx.Err() immediately before touching WFP so a cancellation racing with Disconnect()
+	// or SetMode() cannot arm permanent filters after StopDataPlane has begun.
+	if err := ctx.Err(); err != nil {
+		_ = d.stopDataPlaneLocked(false)
+		return out, err
+	}
 	if err := d.applyFirewallPolicyLocked(settings, dev.LUID(), nic); err != nil {
 		// Fail-closed: keep TUN torn down if kill switch could not be applied cleanly.
-		_ = d.StopDataPlane(false)
+		_ = d.stopDataPlaneLocked(false)
 		return out, &FirewallApplyError{Cause: err}
+	}
+	if err := ctx.Err(); err != nil {
+		_ = d.stopDataPlaneLocked(false)
+		return out, err
 	}
 
 	if settings.Mode == config.ModeFullAnycastPrivacy && settings.KillSwitch != config.KillSwitchOff {
@@ -592,6 +646,14 @@ func (d *LiveRuntimeDriver) applyFirewallPolicyLocked(settings config.Settings, 
 }
 
 func (d *LiveRuntimeDriver) StopDataPlane(removePermanentKS bool) error {
+	// Serialize teardown with StartDataPlane so a cancelled bring-up cannot apply WFP filters
+	// after StopDataPlane returns (and accidentally strand permanent kill-switch filters).
+	d.startMu.Lock()
+	defer d.startMu.Unlock()
+	return d.stopDataPlaneLocked(removePermanentKS)
+}
+
+func (d *LiveRuntimeDriver) stopDataPlaneLocked(removePermanentKS bool) error {
 	d.mu.Lock()
 	ns := d.netstack
 	dev := d.wintunDev
@@ -709,8 +771,18 @@ func (d *LiveRuntimeDriver) refreshNetworkBindings(ctx context.Context, settings
 	d.smartRouter.SetDialers(boundDialer.DialContext, d.tunnelEngine.DialContext)
 
 	if dev != nil {
-		if err := d.applyFirewallPolicyLocked(settings, dev.LUID(), nic); err != nil {
-			return &FirewallApplyError{Cause: err}
+		d.startMu.Lock()
+		d.mu.Lock()
+		curDev := d.wintunDev
+		curNIC := d.nicInfo
+		d.mu.Unlock()
+		var fwErr error
+		if curDev != nil {
+			fwErr = d.applyFirewallPolicyLocked(settings, curDev.LUID(), curNIC)
+		}
+		d.startMu.Unlock()
+		if fwErr != nil {
+			return &FirewallApplyError{Cause: fwErr}
 		}
 	}
 	return nil
@@ -777,11 +849,18 @@ func (d *LiveRuntimeDriver) CheckAndHealTunnel(ctx context.Context, settings con
 	d.wgStallCount = 0
 	d.lastFailoverAt = now
 	dev := d.wintunDev
-	nic := d.nicInfo
 	d.mu.Unlock()
 
 	if dev != nil && settings.Mode == config.ModeFullAnycastPrivacy {
-		_ = d.applyFirewallPolicyLocked(settings, dev.LUID(), nic)
+		d.startMu.Lock()
+		d.mu.Lock()
+		curDev := d.wintunDev
+		curNIC := d.nicInfo
+		d.mu.Unlock()
+		if curDev != nil {
+			_ = d.applyFirewallPolicyLocked(settings, curDev.LUID(), curNIC)
+		}
+		d.startMu.Unlock()
 	}
 	if d.logger != nil {
 		reason := "probe-loss"

@@ -91,8 +91,70 @@ func ProcessQUICInitial(payload []byte, mode config.QuicHandlingMode) (QUICActio
 // public RFC 9001/9369 Initial salt and extracts the TLS 1.3 ClientHello SNI hostname
 // from its CRYPTO frame(s) — zero MITM, pure read-only inspection.
 func ExtractQUICInitialSNI(pkt []byte) (string, error) {
-	if !IsQUICInitial(pkt) {
+	frags, maxEnd, err := decryptQUICInitialCryptoFrags(pkt)
+	if err != nil {
+		return "", err
+	}
+	cryptoStream := assembleCryptoFrags(frags, maxEnd)
+	if len(cryptoStream) < 4 {
+		return "", ErrNoSNIExtension
+	}
+	info, err := ParseClientHelloHandshake(cryptoStream)
+	if err != nil {
+		return "", err
+	}
+	return info.ServerName, nil
+}
+
+// ExtractQUICInitialSNIMulti decrypts one or more QUIC v1/v2 Initial packets belonging to the
+// same handshake (e.g. Post-Quantum X25519MLKEM768 ClientHellos split across 2+ UDP datagrams
+// with randomized TLS extension order), reassembles their CRYPTO frames by offset, and
+// extracts the TLS 1.3 SNI hostname — zero MITM, pure read-only inspection.
+func ExtractQUICInitialSNIMulti(pkts [][]byte) (string, error) {
+	if len(pkts) == 0 {
 		return "", ErrNotQUICInitial
+	}
+	if len(pkts) == 1 {
+		return ExtractQUICInitialSNI(pkts[0])
+	}
+
+	var allFrags []quicCryptoFrag
+	maxEnd := 0
+	var lastErr error
+	decryptedAny := false
+
+	for _, pkt := range pkts {
+		frags, end, err := decryptQUICInitialCryptoFrags(pkt)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		decryptedAny = true
+		if end > maxEnd {
+			maxEnd = end
+		}
+		allFrags = append(allFrags, frags...)
+	}
+	if !decryptedAny {
+		if lastErr != nil {
+			return "", lastErr
+		}
+		return "", ErrNotQUICInitial
+	}
+	cryptoStream := assembleCryptoFrags(allFrags, maxEnd)
+	if len(cryptoStream) < 4 {
+		return "", ErrNoSNIExtension
+	}
+	info, err := ParseClientHelloHandshake(cryptoStream)
+	if err != nil {
+		return "", err
+	}
+	return info.ServerName, nil
+}
+
+func decryptQUICInitialCryptoFrags(pkt []byte) ([]quicCryptoFrag, int, error) {
+	if !IsQUICInitial(pkt) {
+		return nil, 0, ErrNotQUICInitial
 	}
 	ver := binary.BigEndian.Uint32(pkt[1:5])
 	var salt []byte
@@ -105,17 +167,17 @@ func ExtractQUICInitialSNI(pkt []byte) (string, error) {
 		salt = quicV2InitialSalt
 		keyLabel, ivLabel, hpLabel = "quicv2 key", "quicv2 iv", "quicv2 hp"
 	default:
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 
 	pos := 5
 	if pos >= len(pkt) {
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 	dcidLen := int(pkt[pos])
 	pos++
 	if dcidLen > 20 || pos+dcidLen >= len(pkt) {
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 	dcid := pkt[pos : pos+dcidLen]
 	pos += dcidLen
@@ -123,19 +185,19 @@ func ExtractQUICInitialSNI(pkt []byte) (string, error) {
 	scidLen := int(pkt[pos])
 	pos++
 	if scidLen > 20 || pos+scidLen >= len(pkt) {
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 	pos += scidLen
 
 	tokenLen, n := readQUICVarInt(pkt[pos:])
 	if n == 0 || uint64(pos+n)+tokenLen > uint64(len(pkt)) {
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 	pos += n + int(tokenLen)
 
 	payloadLen, n := readQUICVarInt(pkt[pos:])
 	if n == 0 || payloadLen < 20 || uint64(pos+n)+payloadLen > uint64(len(pkt)) {
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 	pos += n
 	pnOffset := pos
@@ -144,30 +206,30 @@ func ExtractQUICInitialSNI(pkt []byte) (string, error) {
 	// RFC 9001 Section 5.4.2: header protection sample starts 4 bytes after pnOffset.
 	sampleOffset := pnOffset + 4
 	if sampleOffset+16 > packetEnd {
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 
 	initialSecret := hkdf.Extract(sha256.New, dcid, salt)
 	clientSecret, err := hkdfExpandLabel(initialSecret, "client in", 32)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 	key, err := hkdfExpandLabel(clientSecret, keyLabel, 16)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 	iv, err := hkdfExpandLabel(clientSecret, ivLabel, 12)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 	hpKey, err := hkdfExpandLabel(clientSecret, hpLabel, 16)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 
 	hpBlock, err := aes.NewCipher(hpKey)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 	var mask [16]byte
 	hpBlock.Encrypt(mask[:], pkt[sampleOffset:sampleOffset+16])
@@ -176,7 +238,7 @@ func ExtractQUICInitialSNI(pkt []byte) (string, error) {
 	unprotectedFirst := pkt[0] ^ (mask[0] & 0x0f)
 	pnLen := int(unprotectedFirst&0x03) + 1
 	if pnOffset+pnLen+16 > packetEnd {
-		return "", ErrNotQUICInitial
+		return nil, 0, ErrNotQUICInitial
 	}
 
 	aad := make([]byte, pnOffset+pnLen)
@@ -198,26 +260,19 @@ func ExtractQUICInitialSNI(pkt []byte) (string, error) {
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 	plaintext, err := aead.Open(nil, nonce, pkt[pnOffset+pnLen:packetEnd], aad)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
 
-	cryptoStream := extractQUICCryptoStream(plaintext)
-	if len(cryptoStream) < 4 {
-		return "", ErrNoSNIExtension
-	}
-	info, err := ParseClientHelloHandshake(cryptoStream)
-	if err != nil {
-		return "", err
-	}
-	return info.ServerName, nil
+	frags, maxEnd := extractQUICCryptoFrags(plaintext)
+	return frags, maxEnd, nil
 }
 
 func readQUICVarInt(b []byte) (uint64, int) {
@@ -257,9 +312,9 @@ type quicCryptoFrag struct {
 	data   []byte
 }
 
-// extractQUICCryptoStream scans decrypted Initial frames and reassembles CRYPTO (0x06) frames
-// starting from offset 0 into a contiguous TLS handshake byte slice.
-func extractQUICCryptoStream(frames []byte) []byte {
+// extractQUICCryptoFrags scans decrypted Initial frames and returns all CRYPTO (0x06)
+// fragments together with their maximum end offset.
+func extractQUICCryptoFrags(frames []byte) ([]quicCryptoFrag, int) {
 	var frags []quicCryptoFrag
 	maxEnd := 0
 
@@ -275,12 +330,12 @@ func extractQUICCryptoStream(frames []byte) []byte {
 		case 0x06: // CRYPTO
 			off, n1 := readQUICVarInt(frames[pos:])
 			if n1 == 0 {
-				return nil
+				return frags, maxEnd
 			}
 			pos += n1
 			ln, n2 := readQUICVarInt(frames[pos:])
 			if n2 == 0 || uint64(pos+n2)+ln > uint64(len(frames)) {
-				return nil
+				return frags, maxEnd
 			}
 			pos += n2
 			if off < 16384 && ln <= 16384 {
@@ -292,12 +347,12 @@ func extractQUICCryptoStream(frames []byte) []byte {
 			}
 			pos += int(ln)
 		case 0x02, 0x03: // ACK (not expected in client Initial, stop safely)
-			return assembleCryptoFrags(frags, maxEnd)
+			return frags, maxEnd
 		default:
-			return assembleCryptoFrags(frags, maxEnd)
+			return frags, maxEnd
 		}
 	}
-	return assembleCryptoFrags(frags, maxEnd)
+	return frags, maxEnd
 }
 
 func assembleCryptoFrags(frags []quicCryptoFrag, maxEnd int) []byte {

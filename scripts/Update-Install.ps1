@@ -14,8 +14,18 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+if (-not [System.IO.Path]::IsPathRooted($SourceAppDir)) {
+    $SourceAppDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $SourceAppDir))
+} else {
+    $SourceAppDir = [System.IO.Path]::GetFullPath($SourceAppDir)
+}
+
 if ([string]::IsNullOrWhiteSpace($TargetAppDir)) {
     $TargetAppDir = Join-Path (Split-Path -Parent $PSScriptRoot) "App"
+} elseif (-not [System.IO.Path]::IsPathRooted($TargetAppDir)) {
+    $TargetAppDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $TargetAppDir))
+} else {
+    $TargetAppDir = [System.IO.Path]::GetFullPath($TargetAppDir)
 }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())

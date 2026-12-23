@@ -1058,6 +1058,72 @@ func TestFullAnycastDoesNotPoisonSmartHybridCacheAndDirectQUICPassesThrough(t *t
 	if directUDPDials.Load() != 0 {
 		t.Fatalf("expected DpiBypass QUIC Initial to be dropped for TCP fallback (0 dials), got %d", directUDPDials.Load())
 	}
+
+	// 3) Shared Google Anycast IP QUIC defense:
+	//    When www.youtube.com and www.google.com share an IP (with www.google.com resolved last),
+	//    unidentified UDP/443 packets (e.g. Short Header from a pre-existing QUIC session) MUST be
+	//    dropped for TCP fallback when Content Shield is active, while explicit SNI www.google.com
+	//    QUIC Initial packets STILL pass through untouched!
+	ns := dns.NewNetShield(config.NetShieldMalwareAdsAndTrackers)
+	dnsSrv := dns.NewServer(hybrid.DNS, ns, dns.NewUpstreamResolver(hybrid.DNS, nil), nil, nil)
+	sharedGoogleIP := netip.MustParseAddr("142.250.187.174")
+	dnsSrv.Correlation().Record(sharedGoogleIP, "www.youtube.com", 5*time.Minute, false)
+	dnsSrv.Correlation().Record(sharedGoogleIP, "www.google.com", 5*time.Minute, false)
+
+	ca, err := shield.NewInMemoryCA()
+	if err != nil {
+		t.Fatalf("NewInMemoryCA: %v", err)
+	}
+	shEng := shield.NewEngine(hybrid.ContentShield, ns, nil)
+	shEng.SetCertAuthority(ca)
+
+	srWithShield := NewSmartRouter(hybrid, dnsSrv, cache, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "udp" {
+			directUDPDials.Add(1)
+			return net.Dial("udp", udpEcho.LocalAddr().String())
+		}
+		return dialOK(ctx, network, addr)
+	}, dialOK, nil)
+	srWithShield.SetContentShield(shEng)
+
+	// 3a) Short Header UDP/443 packet to shared IP -> dropped (0 UDP dials -> TCP/443 fallback).
+	directUDPDials.Store(0)
+	u5, u6 := net.Pipe()
+	doneU3 := make(chan struct{})
+	go func() {
+		srWithShield.HandleUDP(context.Background(), u6, tun.FlowMeta{
+			Protocol: "udp",
+			DstIP:    sharedGoogleIP,
+			DstPort:  443,
+		})
+		close(doneU3)
+	}()
+	_, _ = u5.Write([]byte{0x43, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f})
+	_ = u5.Close()
+	<-doneU3
+	if directUDPDials.Load() != 0 {
+		t.Fatalf("expected Short Header QUIC to shared YouTube/Google IP to drop for TCP fallback, got %d dials", directUDPDials.Load())
+	}
+
+	// 3b) Explicit QUIC Initial with SNI=www.google.com to the SAME shared IP -> still passes through!
+	directUDPDials.Store(0)
+	googleQuic := captureQUIC("www.google.com")
+	u7, u8 := net.Pipe()
+	doneU4 := make(chan struct{})
+	go func() {
+		srWithShield.HandleUDP(context.Background(), u8, tun.FlowMeta{
+			Protocol: "udp",
+			DstIP:    sharedGoogleIP,
+			DstPort:  443,
+		})
+		close(doneU4)
+	}()
+	_, _ = u7.Write(googleQuic)
+	_ = u7.Close()
+	<-doneU4
+	if directUDPDials.Load() != 1 {
+		t.Fatalf("expected explicit SNI=www.google.com QUIC Initial on shared IP to pass through (1 dial), got %d", directUDPDials.Load())
+	}
 }
 
 func TestSmartHybridAntiFalseVPNEscalationAndDirectRecovery(t *testing.T) {
@@ -1287,5 +1353,437 @@ func TestSmartHybridAntiFalseVPNEscalationAndDirectRecovery(t *testing.T) {
 	_ = runHTTPFlow("blip-domain-b.example.org")
 	if rec, cached := cache.Get("blip-domain-b.example.org"); cached {
 		t.Fatalf("global network blip must not poison RouteCache with %+v", rec)
+	}
+}
+
+func TestHandleTCPPreconnectYouTubeShieldAndClosedClientNoDial(t *testing.T) {
+	ca, err := shield.NewInMemoryCA()
+	if err != nil {
+		t.Fatalf("NewInMemoryCA: %v", err)
+	}
+
+	// Upstream mock YouTube TLS server returning player JSON with ads.
+	ytUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"videoDetails":{"videoId":"preconnectOK"},"adPlacements":[{"id":"pre"}]}`))
+	}))
+	defer ytUpstream.Close()
+	ytAddr := strings.TrimPrefix(ytUpstream.URL, "https://")
+
+	// Upstream mock non-YouTube Google TLS server (direct pass-through on shared IP).
+	googleUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("google-direct-ok"))
+	}))
+	defer googleUpstream.Close()
+	googleAddr := strings.TrimPrefix(googleUpstream.URL, "https://")
+
+	settings := config.DefaultSettings()
+	settings.Mode = config.ModeSmartHybrid
+	ns := dns.NewNetShield(config.NetShieldMalwareAdsAndTrackers)
+	dnsSrv := dns.NewServer(settings.DNS, ns, dns.NewUpstreamResolver(settings.DNS, nil), nil, nil)
+	shieldEng := shield.NewEngine(settings.ContentShield, ns, nil)
+	shieldEng.SetCertAuthority(ca)
+	shieldEng.SetUpstreamTLSForTesting(&tls.Config{InsecureSkipVerify: true})
+
+	sharedIP := netip.MustParseAddr("142.250.187.174")
+	dnsSrv.Correlation().Record(sharedIP, "www.youtube.com", 5*time.Minute, false)
+	dnsSrv.Correlation().Record(sharedIP, "www.google.com", 5*time.Minute, false)
+
+	var directDials atomic.Int32
+	var routeToGoogle atomic.Bool
+	directFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		directDials.Add(1)
+		if routeToGoogle.Load() {
+			return net.Dial("tcp", googleAddr)
+		}
+		return net.Dial("tcp", ytAddr)
+	}
+
+	cache, _ := OpenRouteCache(":memory:")
+	defer cache.Close()
+	sr := NewSmartRouter(settings, dnsSrv, cache, directFn, nil, nil)
+	sr.SetContentShield(shieldEng)
+
+	// 1. Immediately closed client preconnect socket -> MUST exit cleanly with ZERO upstream dials!
+	cClosed1, cClosed2 := net.Pipe()
+	doneClosed := make(chan struct{})
+	go func() {
+		sr.HandleTCP(context.Background(), cClosed2, tun.FlowMeta{
+			Protocol: "tcp",
+			DstIP:    sharedIP,
+			DstPort:  443,
+		})
+		close(doneClosed)
+	}()
+	_ = cClosed1.Close()
+	<-doneClosed
+	if directDials.Load() != 0 {
+		t.Fatalf("closed client socket triggered %d wasted upstream dial(s)", directDials.Load())
+	}
+
+	// 2. Delayed Chrome preconnect (>250ms before ClientHello) to www.youtube.com on shared IP ->
+	//    MUST still enter Content Shield (pruning adPlacements) instead of bypassing as smart-direct!
+	c1, c2 := net.Pipe()
+	doneYT := make(chan struct{})
+	go func() {
+		sr.HandleTCP(context.Background(), c2, tun.FlowMeta{
+			Protocol: "tcp",
+			DstIP:    sharedIP,
+			DstPort:  443,
+		})
+		close(doneYT)
+	}()
+	time.Sleep(350 * time.Millisecond)
+
+	ytClient := &http.Client{
+		Transport: &http.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				tc := tls.Client(c1, &tls.Config{ServerName: "www.youtube.com", RootCAs: ca.RootCertPool()})
+				if err := tc.HandshakeContext(ctx); err != nil {
+					return nil, err
+				}
+				return tc, nil
+			},
+		},
+	}
+	respYT, err := ytClient.Post("https://www.youtube.com/youtubei/v1/player", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("delayed preconnect YouTube POST failed: %v", err)
+	}
+	ytBody, _ := io.ReadAll(respYT.Body)
+	respYT.Body.Close()
+	ytClient.CloseIdleConnections()
+	<-doneYT
+
+	if strings.Contains(string(ytBody), "adPlacements") || !strings.Contains(string(ytBody), "preconnectOK") {
+		t.Fatalf("delayed preconnect bypassed Content Shield: %s", string(ytBody))
+	}
+
+	// 3. Delayed Chrome preconnect (>250ms) to www.google.com on the SAME shared IP ->
+	//    MUST pass straight through Direct untouched (never MITM'd by Content Shield!).
+	routeToGoogle.Store(true)
+	c3, c4 := net.Pipe()
+	doneGoogle := make(chan struct{})
+	go func() {
+		sr.HandleTCP(context.Background(), c4, tun.FlowMeta{
+			Protocol: "tcp",
+			DstIP:    sharedIP,
+			DstPort:  443,
+		})
+		close(doneGoogle)
+	}()
+	time.Sleep(350 * time.Millisecond)
+
+	googleClient := &http.Client{
+		Transport: &http.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				tc := tls.Client(c3, &tls.Config{ServerName: "www.google.com", InsecureSkipVerify: true})
+				if err := tc.HandshakeContext(ctx); err != nil {
+					return nil, err
+				}
+				return tc, nil
+			},
+		},
+	}
+	respG, err := googleClient.Get("https://www.google.com/")
+	if err != nil {
+		t.Fatalf("delayed preconnect www.google.com on shared IP failed: %v", err)
+	}
+	gBody, _ := io.ReadAll(respG.Body)
+	respG.Body.Close()
+	googleClient.CloseIdleConnections()
+	<-doneGoogle
+
+	if string(gBody) != "google-direct-ok" {
+		t.Fatalf("unexpected www.google.com response on shared IP: %q", string(gBody))
+	}
+}
+
+func TestSmartHybridYouTubeMediaAffinityPreventsWARPIPMismatch(t *testing.T) {
+	cache, err := OpenRouteCache(":memory:")
+	if err != nil {
+		t.Fatalf("OpenRouteCache: %v", err)
+	}
+	defer cache.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nTUNNEL-OK"))
+			}(c)
+		}
+	}()
+
+	var tunnelDials atomic.Int32
+	failingDirect := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}
+	workingTunnel := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		tunnelDials.Add(1)
+		return net.Dial("tcp", ln.Addr().String())
+	}
+
+	settings := config.DefaultSettings()
+	settings.Mode = config.ModeSmartHybrid
+	sr := NewSmartRouter(settings, nil, cache, failingDirect, workingTunnel, nil)
+
+	runFlow := func(host string) string {
+		c1, c2 := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			sr.HandleTCP(context.Background(), c2, tun.FlowMeta{
+				Protocol: "tcp",
+				DstIP:    netip.MustParseAddr("212.156.168.14"),
+				DstPort:  80,
+			})
+			close(done)
+		}()
+		_, _ = c1.Write([]byte("GET /videoplayback HTTP/1.1\r\nHost: " + host + "\r\n\r\n"))
+		resp, _ := io.ReadAll(c1)
+		_ = c1.Close()
+		<-done
+		return string(resp)
+	}
+
+	// 1. When www.youtube.com is on Direct (residential IP), googlevideo.com & *.c.youtube.com
+	//    MUST NEVER escalate to AnycastTunnel on Direct timeouts (prevents HTTP 403 IP mismatch!).
+	_ = runFlow("rr3---sn-u0g3uxax3-pnuy.googlevideo.com")
+	_ = runFlow("rr4---sn-ajnv45-5i.c.youtube.com")
+	if tunnelDials.Load() != 0 {
+		t.Fatalf("expected 0 AnycastTunnel dials for googlevideo/c.youtube while www.youtube.com is Direct, got %d", tunnelDials.Load())
+	}
+
+	// 2. If www.youtube.com IS routed over AnycastTunnel (censored ISP), googlevideo.com MUST
+	//    automatically follow onto AnycastTunnel so signed stream URLs match egress IP!
+	_ = cache.RecordObservation("www.youtube.com", RouteAnycastTunnel, "escalated-anycast-tunnel", 15*time.Minute)
+	if resp := runFlow("rr3---sn-u0g3uxax3-pnuy.googlevideo.com"); !strings.Contains(resp, "TUNNEL-OK") {
+		t.Fatalf("expected googlevideo.com to follow www.youtube.com onto AnycastTunnel, got %q", resp)
+	}
+	if tunnelDials.Load() != 1 {
+		t.Fatalf("expected 1 AnycastTunnel dial when www.youtube.com uses tunnel, got %d", tunnelDials.Load())
+	}
+}
+
+func TestPostRestartQUICShortHeaderDropAndTLSSNIBackfill(t *testing.T) {
+	ca, err := shield.NewInMemoryCA()
+	if err != nil {
+		t.Fatalf("NewInMemoryCA: %v", err)
+	}
+	cache, err := OpenRouteCache(":memory:")
+	if err != nil {
+		t.Fatalf("OpenRouteCache: %v", err)
+	}
+	defer cache.Close()
+
+	settings := config.DefaultSettings()
+	ns := dns.NewNetShield(config.NetShieldMalwareAdsAndTrackers)
+	dnsSrv := dns.NewServer(settings.DNS, ns, dns.NewUpstreamResolver(settings.DNS, nil), nil, nil)
+	shieldEng := shield.NewEngine(settings.ContentShield, ns, nil)
+	shieldEng.SetCertAuthority(ca)
+	shieldEng.SetUpstreamTLSForTesting(&tls.Config{InsecureSkipVerify: true})
+
+	ytUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ytUpstream.Close()
+	upAddr := strings.TrimPrefix(ytUpstream.URL, "https://")
+
+	var udpDials atomic.Int32
+	sr := NewSmartRouter(settings, dnsSrv, cache,
+		func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network == "udp" {
+				udpDials.Add(1)
+				return nil, context.DeadlineExceeded
+			}
+			return net.Dial("tcp", upAddr)
+		},
+		nil,
+		nil,
+	)
+	sr.SetContentShield(shieldEng)
+
+	// 1. Pre-existing QUIC 1-RTT Short-Header UDP/443 flow right after service restart (empty
+	//    CorrelationTable) MUST be dropped without dialing upstream so Chrome cannot keep an
+	//    unfiltered HTTP/3 YouTube session alive across restarts!
+	staleIP := netip.MustParseAddr("142.250.187.206")
+	shortHdr := make([]byte, 48)
+	shortHdr[0] = 0x43 // QUIC 1-RTT Short Header (Form=0, Fixed=1)
+	c1, c2 := net.Pipe()
+	done1 := make(chan struct{})
+	go func() {
+		sr.HandleUDP(context.Background(), c2, tun.FlowMeta{
+			Protocol: "udp",
+			DstIP:    staleIP,
+			DstPort:  443,
+		})
+		close(done1)
+	}()
+	_, _ = c1.Write(shortHdr)
+	_ = c1.Close()
+	<-done1
+	if udpDials.Load() != 0 {
+		t.Fatalf("expected pre-existing QUIC Short-Header flow on UDP/443 to be dropped, got %d upstream UDP dial(s)", udpDials.Load())
+	}
+
+	// 2. TLS SNI backfill on HandleTCP: when a browser connects to a cached IP with SNI=www.youtube.com
+	//    without re-querying DNS, HandleTCP MUST backfill CorrelationTable so HandleUDP knows that IP!
+	cachedIP := netip.MustParseAddr("142.250.185.110")
+	t1, t2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		sr.HandleTCP(context.Background(), t2, tun.FlowMeta{
+			Protocol: "tcp",
+			DstIP:    cachedIP,
+			DstPort:  443,
+		})
+		close(done2)
+	}()
+	tc := tls.Client(t1, &tls.Config{ServerName: "www.youtube.com", RootCAs: ca.RootCertPool()})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("TLS handshake with Content Shield failed: %v", err)
+	}
+	_ = tc.Close()
+	<-done2
+
+	if dom, ok := dnsSrv.Correlation().FindDomainForIP(cachedIP, shield.IsYouTubeFilteredHost); !ok || dom != "www.youtube.com" {
+		t.Fatalf("expected HandleTCP TLS SNI to backfill CorrelationTable with www.youtube.com, got ok=%v dom=%q", ok, dom)
+	}
+}
+
+func TestSmartHybridCircuitBreakerHalfOpenDoesNotWedge(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.Mode = config.ModeSmartHybrid
+	settings.ContentShield.Enabled = false
+
+	dnsSrv := dns.NewServer(settings.DNS, dns.NewNetShield(config.NetShieldOff), dns.NewUpstreamResolver(settings.DNS, nil), nil, nil)
+	cache, err := OpenRouteCache(":memory:")
+	if err != nil {
+		t.Fatalf("OpenRouteCache: %v", err)
+	}
+	defer cache.Close()
+
+	domain := "cached-tunnel.example"
+	dstIP := netip.MustParseAddr("198.51.100.42")
+	dnsSrv.Correlation().Record(dstIP, domain, 5*time.Minute, false)
+	cache.RecordObservation(domain, RouteAnycastTunnel, "test", 5*time.Minute)
+	rec, hasCached := cache.Get(domain)
+	if !hasCached {
+		t.Fatal("expected cached route record")
+	}
+
+	var directDials, tunnelDials atomic.Int32
+	directFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		directDials.Add(1)
+		c1, c2 := net.Pipe()
+		go func() { _ = c2.Close() }()
+		return c1, nil
+	}
+	tunnelFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		tunnelDials.Add(1)
+		c1, c2 := net.Pipe()
+		go func() { _ = c2.Close() }()
+		return c1, nil
+	}
+
+	sr := NewSmartRouter(settings, dnsSrv, cache, directFn, tunnelFn, nil)
+	meta := tun.FlowMeta{Protocol: "udp", DstIP: dstIP, DstPort: 443}
+	split := compileSplitTunnel(settings.SplitTunnel)
+
+	// 1. Open breaker, expire cooldown, confirm decideRoute() does NOT claim half-open slot.
+	sr.recordTunnelFailure()
+	sr.recordTunnelFailure()
+	sr.tunHealthMu.Lock()
+	sr.tunCircuitOpenTil = time.Now().Add(-time.Second)
+	sr.tunHealthMu.Unlock()
+
+	decision, _, _ := sr.decideRoute(domain, meta, settings, rec, hasCached, &split)
+	if decision != RouteAnycastTunnel {
+		t.Fatalf("expected decideRoute to allow half-open tunnel probe, got %s", decision)
+	}
+	sr.tunHealthMu.Lock()
+	probing := sr.tunHalfOpenProbing
+	sr.tunHealthMu.Unlock()
+	if probing {
+		t.Fatal("decideRoute must be read-only and must not set tunHalfOpenProbing")
+	}
+
+	// 2. HandleUDP must claim the single probe slot once, dial tunnelFn, and close the breaker.
+	u1, u2 := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		sr.HandleUDP(context.Background(), u2, meta)
+		close(done)
+	}()
+	_, _ = u1.Write([]byte{0x01, 0x02, 0x03})
+	_ = u1.Close()
+	<-done
+
+	if tunnelDials.Load() != 1 {
+		t.Fatalf("expected HandleUDP half-open probe to dial tunnelFn once, got %d (direct=%d)", tunnelDials.Load(), directDials.Load())
+	}
+	sr.tunHealthMu.Lock()
+	openTil := sr.tunCircuitOpenTil
+	probing = sr.tunHalfOpenProbing
+	sr.tunHealthMu.Unlock()
+	if !openTil.IsZero() || probing {
+		t.Fatalf("expected breaker fully closed after successful UDP probe, openTil=%v probing=%v", openTil, probing)
+	}
+
+	// 3. Content Shield trackedTunnel must also succeed after decideRoute() on an expired cooldown.
+	sr.recordTunnelFailure()
+	sr.recordTunnelFailure()
+	sr.tunHealthMu.Lock()
+	sr.tunCircuitOpenTil = time.Now().Add(-time.Second)
+	sr.tunHealthMu.Unlock()
+
+	tcpMeta := tun.FlowMeta{Protocol: "tcp", DstIP: dstIP, DstPort: 443}
+	decision, allowEsc, _ := sr.decideRoute(domain, tcpMeta, settings, rec, hasCached, &split)
+	dialers := sr.makeShieldUpstreamDialers(decision, allowEsc, settings, directFn, tunnelFn, nil)
+	if len(dialers) == 0 {
+		t.Fatal("expected non-empty shield dialers")
+	}
+	conn, err := dialers[0](context.Background(), "tcp", "198.51.100.42:443")
+	if err != nil {
+		t.Fatalf("expected trackedTunnel half-open probe to succeed, got %v", err)
+	}
+	_ = conn.Close()
+	if tunnelDials.Load() != 2 {
+		t.Fatalf("expected trackedTunnel half-open probe to dial tunnelFn (total 2), got %d", tunnelDials.Load())
+	}
+
+	// 4. Suppressed Step-3 escalation for a recently-Direct domain must not leave tunHalfOpenProbing stuck.
+	sr.recordTunnelFailure()
+	sr.recordTunnelFailure()
+	sr.tunHealthMu.Lock()
+	sr.tunCircuitOpenTil = time.Now().Add(-time.Second)
+	sr.tunHealthMu.Unlock()
+
+	recentDom := "recent-direct.example"
+	sr.recordDirectSuccess(recentDom)
+	failDirect := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return nil, errors.New("connection refused")
+	}
+	_, _, _, _ = sr.dialWithSelfHealing(
+		context.Background(), "198.51.100.43:443", nil, recentDom, nil, false,
+		RouteDirect, true, "smart-direct", settings, failDirect, tunnelFn,
+	)
+	sr.tunHealthMu.Lock()
+	probing = sr.tunHalfOpenProbing
+	sr.tunHealthMu.Unlock()
+	if probing {
+		t.Fatal("suppressed escalation must not leave tunHalfOpenProbing stuck true")
 	}
 }

@@ -44,7 +44,12 @@ func runCLI(args []string) int {
 	cmd := strings.ToLower(filtered[0])
 	rest := filtered[1:]
 	client := ipc.NewClient(ipc.DefaultPipeName)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	timeout := 15 * time.Second
+	if cmd == "connect" || cmd == "mode" {
+		// Allow room for Wintun deterministic-GUID PnP timeout + fresh-GUID fallback + tunnel handshake.
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	handleErr := func(err error) int {

@@ -568,5 +568,22 @@ func TestTunedWireGuardNetstackLoopbackThroughput(t *testing.T) {
 	}
 }
 
+func TestParseWireGuardConfFileRejectsUnsafeAndOversized(t *testing.T) {
+	if _, err := ParseWireGuardConfFile(`\\attacker\share\wg0.conf`); err == nil {
+		t.Fatal("expected ParseWireGuardConfFile to reject UNC path")
+	}
+	dir := t.TempDir()
+	txtPath := filepath.Join(dir, "wg0.txt")
+	_ = os.WriteFile(txtPath, []byte("[Interface]\n"), 0o600)
+	if _, err := ParseWireGuardConfFile(txtPath); err == nil {
+		t.Fatal("expected ParseWireGuardConfFile to reject non-.conf file")
+	}
+	bigPath := filepath.Join(dir, "huge.conf")
+	_ = os.WriteFile(bigPath, make([]byte, maxWireGuardConfBytes+1), 0o600)
+	if _, err := ParseWireGuardConfFile(bigPath); err == nil {
+		t.Fatal("expected ParseWireGuardConfFile to reject oversized .conf file")
+	}
+}
+
 
 

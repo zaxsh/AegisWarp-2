@@ -99,3 +99,50 @@ func TestDPAPIRoundTripAndCorruptionRecovery(t *testing.T) {
 		t.Fatalf("corrupted sealed file was not purged: %v", statErr)
 	}
 }
+
+func TestValidateWireGuardConfigPathAndSettings(t *testing.T) {
+	bad := []string{
+		"",
+		`\\attacker\share\wg0.conf`,
+		`//attacker/share/wg0.conf`,
+		`\\.\C:\wg0.conf`,
+		`\\?\C:\wg0.conf`,
+		`relative\wg0.conf`,
+		`C:\Windows\System32\config\SAM`,
+		`C:\temp\notes.txt`,
+		"C:\\temp\\wg0.conf\x00.txt",
+		"C:\\temp\\wg0\n.conf",
+	}
+	for _, p := range bad {
+		if _, err := ValidateWireGuardConfigPath(p); err == nil {
+			t.Fatalf("expected ValidateWireGuardConfigPath(%q) to fail", p)
+		}
+		s := DefaultSettings()
+		s.Profiles = append(s.Profiles, WireGuardProfile{
+			ID:            "wg-bad",
+			Name:          "Bad",
+			Type:          "wireguard",
+			RawConfigPath: p,
+		})
+		if p != "" {
+			if err := s.ValidateAndNormalize(); err == nil {
+				t.Fatalf("expected ValidateAndNormalize to reject raw_config_path %q", p)
+			}
+		}
+	}
+
+	good := filepath.Join(t.TempDir(), "my-tunnel.conf")
+	s := DefaultSettings()
+	s.Profiles = append(s.Profiles, WireGuardProfile{
+		ID:            "wg-good",
+		Name:          "Good",
+		Type:          "wireguard",
+		RawConfigPath: "  " + good + "  ",
+	})
+	if err := s.ValidateAndNormalize(); err != nil {
+		t.Fatalf("expected valid local .conf path to pass, got %v", err)
+	}
+	if s.Profiles[1].RawConfigPath != filepath.Clean(good) {
+		t.Fatalf("expected normalized path %q, got %q", filepath.Clean(good), s.Profiles[1].RawConfigPath)
+	}
+}

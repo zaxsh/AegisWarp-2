@@ -52,6 +52,16 @@ type Engine struct {
 	h2Inflight       map[string]*h2DialFlight
 	h2Trans          *http2.Transport
 	utlsSessionCache utls.ClientSessionCache
+
+	// Short-lived per-videoId Innertube fallback state for anti-adblock UNPLAYABLE (3037019)
+	// and 0.00s/0x0 SABR stall reloads.
+	ytRetryMu    sync.Mutex
+	ytVideoRetry map[string]ytVideoRetryEntry
+}
+
+type ytVideoRetryEntry struct {
+	nextStrategy int
+	expiresAt    time.Time
 }
 
 type h2DialFlight struct {
@@ -77,6 +87,7 @@ func NewEngine(cfg config.ContentShieldConfig, ns *dns.NetShield, logger *loggin
 		h2Pool:           make(map[string]*http2.ClientConn, 8),
 		h2Inflight:       make(map[string]*h2DialFlight, 8),
 		utlsSessionCache: utls.NewLRUClientSessionCache(64),
+		ytVideoRetry:     make(map[string]ytVideoRetryEntry, 32),
 		h2Trans: &http2.Transport{
 			DisableCompression: true,
 			AllowHTTP:          false,
@@ -224,6 +235,53 @@ func (e *Engine) isPinBypassed(processPath, host string) bool {
 	return ok && time.Now().Before(exp)
 }
 
+func (e *Engine) peekYouTubeRetryStrategy(videoID string) int {
+	if e == nil || videoID == "" {
+		return 0
+	}
+	now := time.Now()
+	e.ytRetryMu.Lock()
+	defer e.ytRetryMu.Unlock()
+	ent, ok := e.ytVideoRetry[videoID]
+	if !ok || !now.Before(ent.expiresAt) {
+		if ok {
+			delete(e.ytVideoRetry, videoID)
+		}
+		return 0
+	}
+	return ent.nextStrategy
+}
+
+func (e *Engine) recordYouTubeRetryStrategy(videoID string, nextStrategy int, ttl time.Duration) {
+	if e == nil || videoID == "" {
+		return
+	}
+	now := time.Now()
+	e.ytRetryMu.Lock()
+	defer e.ytRetryMu.Unlock()
+	if e.ytVideoRetry == nil {
+		e.ytVideoRetry = make(map[string]ytVideoRetryEntry, 32)
+	}
+	if len(e.ytVideoRetry) >= 128 {
+		for k, v := range e.ytVideoRetry {
+			if !now.Before(v.expiresAt) {
+				delete(e.ytVideoRetry, k)
+			}
+		}
+		if len(e.ytVideoRetry) >= 128 {
+			clear(e.ytVideoRetry)
+		}
+	}
+	if nextStrategy <= 0 {
+		delete(e.ytVideoRetry, videoID)
+		return
+	}
+	e.ytVideoRetry[videoID] = ytVideoRetryEntry{
+		nextStrategy: nextStrategy,
+		expiresAt:    now.Add(ttl),
+	}
+}
+
 func (e *Engine) recordPinBypass(processPath, host string) {
 	if processPath == "" || host == "" {
 		return
@@ -296,6 +354,21 @@ func (e *Engine) HandleYouTubeTLS(
 	processPath string,
 	dialUpstreams ...UpstreamDialFunc,
 ) {
+	e.HandleYouTubeTLSWithPolicy(ctx, clientConn, host, targetAddr, processPath, "", dialUpstreams...)
+}
+
+// HandleYouTubeTLSWithPolicy behaves like HandleYouTubeTLS while partitioning the shared upstream
+// HTTP/2 connection pool by policyKey so per-domain overrides or mode changes never reuse a socket
+// opened under a different egress policy.
+func (e *Engine) HandleYouTubeTLSWithPolicy(
+	ctx context.Context,
+	clientConn net.Conn,
+	host string,
+	targetAddr string,
+	processPath string,
+	policyKey string,
+	dialUpstreams ...UpstreamDialFunc,
+) {
 	defer clientConn.Close()
 
 	ca := e.CertAuthority()
@@ -318,7 +391,7 @@ func (e *Engine) HandleYouTubeTLS(
 	}
 	defer tlsConn.Close()
 
-	rt := e.newUpstreamRoundTripper(ctx, host, targetAddr, dialers)
+	rt := e.newUpstreamRoundTripper(ctx, host, targetAddr, policyKey, dialers)
 	defer rt.CloseIdleConnections()
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,21 +464,54 @@ func (e *Engine) proxyYouTubeRequest(w http.ResponseWriter, r *http.Request, hos
 		outReq.Header.Set("Accept-Encoding", "gzip, br")
 	}
 
-	// Buffer small POST bodies (e.g. /youtubei/v1/player, /browse, /next) so a stale pooled
-	// HTTP/2 connection can be transparently retried on a fresh upstream socket with zero 502s.
-	if outReq.Body != nil && outReq.Method == http.MethodPost && outReq.ContentLength >= 0 && outReq.ContentLength <= 512*1024 {
-		if bodyBytes, bErr := io.ReadAll(io.LimitReader(outReq.Body, 512*1024)); bErr == nil {
+	// Buffer small POST bodies (e.g. /youtubei/v1/player, /browse, /next — including HTTP/2
+	// streaming POSTs where ContentLength == -1) so a stale pooled HTTP/2 connection can be
+	// transparently retried on a fresh upstream socket with zero 502s, and so anti-adblock
+	// UNPLAYABLE (answer/3037019) player responses can transparently recover upstream.
+	const maxBufferedPostBytes = 512 * 1024
+	var bufferedPostBody []byte
+	if outReq.Body != nil && outReq.Method == http.MethodPost && outReq.ContentLength <= maxBufferedPostBytes {
+		origBody := outReq.Body
+		bodyBytes, bErr := io.ReadAll(io.LimitReader(origBody, maxBufferedPostBytes+1))
+		if bErr == nil && len(bodyBytes) <= maxBufferedPostBytes {
+			_ = origBody.Close()
+			bufferedPostBody = bodyBytes
 			outReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 			outReq.ContentLength = int64(len(bodyBytes))
 			outReq.GetBody = func() (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+			}
+		} else {
+			// Large POST body (>512 KiB, e.g. upload) or partial read: preserve stream losslessly.
+			outReq.Body = &multiReadCloser{
+				Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
+				Closer: origBody,
+			}
+		}
+	}
+
+	isPlayerPost := r.Method == http.MethodPost && IsYouTubePlayerEndpoint(r.URL.Path) && len(bufferedPostBody) > 0
+	playerVideoID := ""
+	activeStrategy := 0
+	if isPlayerPost {
+		playerVideoID = ExtractYouTubePlayerVideoID(bufferedPostBody)
+		if playerVideoID != "" {
+			if nextStrat := e.peekYouTubeRetryStrategy(playerVideoID); nextStrat >= 1 && nextStrat <= YouTubePlayerFallbackCount {
+				if altBody, ok := BuildYouTubePlayerFallbackBody(bufferedPostBody, nextStrat); ok {
+					activeStrategy = nextStrat
+					outReq.Body = io.NopCloser(bytes.NewReader(altBody))
+					outReq.ContentLength = int64(len(altBody))
+					outReq.GetBody = func() (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(altBody)), nil
+					}
+				}
 			}
 		}
 	}
 
 	resp, err := rt.RoundTrip(outReq)
 	if err != nil {
-		if e.logger != nil {
+		if e.logger != nil && r.Context().Err() == nil && !errors.Is(err, context.Canceled) {
 			e.logger.Warn("shield", "upstream request failed (%s %s): %v", r.Method, r.URL.Path, err)
 		}
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
@@ -433,8 +539,9 @@ func (e *Engine) proxyYouTubeRequest(w http.ResponseWriter, r *http.Request, hos
 	const maxFilterBytes = 16 * 1024 * 1024
 	rawCompressed, err := io.ReadAll(io.LimitReader(resp.Body, maxFilterBytes+1))
 	if err != nil {
-		w.WriteHeader(resp.StatusCode)
-		return
+		// Never emit an empty/truncated 200 OK to YouTube's player; abort the stream cleanly so
+		// the browser retries instead of hitting a player JSON parse / playback error.
+		panic(http.ErrAbortHandler)
 	}
 	if len(rawCompressed) > maxFilterBytes {
 		// Safety fallback for abnormally huge responses: stream untouched.
@@ -453,6 +560,82 @@ func (e *Engine) proxyYouTubeRequest(w http.ResponseWriter, r *http.Request, hos
 		return
 	}
 
+	// Transparent anti-adblock UNPLAYABLE (answer/3037019) recovery on /youtubei/v1/player and
+	// /youtubei/v1/get_watch: retry upstream on the pooled HTTP/2 pipe with Innertube fallback
+	// variants (channel -> oaeb -> eafg) before the browser ever sees the error screen!
+	recoveredFromUnplayable := false
+	if isJSON && isPlayerPost && IsYouTubeAntiAdblockUnplayable(plain) {
+		for strat := activeStrategy + 1; strat <= YouTubePlayerFallbackCount; strat++ {
+			altBody, ok := BuildYouTubePlayerFallbackBody(bufferedPostBody, strat)
+			if !ok {
+				continue
+			}
+			retryReq := r.Clone(r.Context())
+			retryReq.RequestURI = ""
+			retryReq.URL.Scheme = "https"
+			if retryReq.Host == "" {
+				retryReq.Host = host
+			}
+			retryReq.URL.Host = retryReq.Host
+			removeHopByHopHeaders(retryReq.Header)
+			retryReq.Header.Set("Accept-Encoding", "gzip, br")
+			retryReq.Body = io.NopCloser(bytes.NewReader(altBody))
+			retryReq.ContentLength = int64(len(altBody))
+			retryReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(altBody)), nil
+			}
+
+			retryResp, rErr := rt.RoundTrip(retryReq)
+			if rErr != nil || retryResp == nil {
+				continue
+			}
+			if retryResp.StatusCode != http.StatusOK {
+				_, _ = io.Copy(io.Discard, io.LimitReader(retryResp.Body, 64*1024))
+				_ = retryResp.Body.Close()
+				continue
+			}
+			retryRaw, readErr := io.ReadAll(io.LimitReader(retryResp.Body, maxFilterBytes+1))
+			_ = retryResp.Body.Close()
+			if readErr != nil || len(retryRaw) > maxFilterBytes {
+				continue
+			}
+			retryEnc := strings.ToLower(strings.TrimSpace(retryResp.Header.Get("Content-Encoding")))
+			retryPlain, rDecErr := decodeBody(retryRaw, retryEnc)
+			if rDecErr != nil {
+				continue
+			}
+			if !IsYouTubeAntiAdblockUnplayable(retryPlain) {
+				// Replace response headers and payload with the recovered playable response!
+				for k := range w.Header() {
+					delete(w.Header(), k)
+				}
+				copyHeaders(w.Header(), retryResp.Header)
+				removeHopByHopHeaders(w.Header())
+				w.Header().Del("Alt-Svc")
+				rawCompressed = retryRaw
+				plain = retryPlain
+				activeStrategy = strat
+				recoveredFromUnplayable = true
+				if e.logger != nil {
+					e.logger.Info("shield", "recovered YouTube UNPLAYABLE (3037019) for video=%s via strategy=%s", playerVideoID, YouTubePlayerFallbackName(strat))
+				}
+				break
+			}
+		}
+	}
+
+	if isJSON && isPlayerPost && playerVideoID != "" {
+		nextStrat := activeStrategy + 1
+		if nextStrat > YouTubePlayerFallbackCount {
+			nextStrat = 0
+		}
+		e.recordYouTubeRetryStrategy(playerVideoID, nextStrat, 20*time.Second)
+	} else if isHTML && strings.HasPrefix(strings.ToLower(r.URL.Path), "/watch") && ContainsYouTubeAntiAdblockUnplayableHTML(plain) {
+		if watchVID := r.URL.Query().Get("v"); watchVID != "" {
+			e.recordYouTubeRetryStrategy(watchVID, 1, 20*time.Second)
+		}
+	}
+
 	var filtered []byte
 	var removed int
 	var modified bool
@@ -466,10 +649,13 @@ func (e *Engine) proxyYouTubeRequest(w http.ResponseWriter, r *http.Request, hos
 		e.netshield.RecordBlock(dns.CategoryAdvertisement)
 	}
 
-	if !modified {
+	if !modified && !recoveredFromUnplayable {
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(rawCompressed)
 		return
+	}
+	if !modified && recoveredFromUnplayable {
+		filtered = plain
 	}
 
 	// Re-compress cleanly with gzip if client accepts gzip, otherwise send uncompressed.
@@ -495,16 +681,29 @@ func isLikelyYouTubeHTMLPath(method, path, accept string) bool {
 		return false
 	}
 	p := strings.ToLower(path)
-	if strings.HasPrefix(p, "/s/") || strings.HasPrefix(p, "/yts/") || strings.HasPrefix(p, "/youtubei/") {
+	if strings.HasPrefix(p, "/s/") ||
+		strings.HasPrefix(p, "/yts/") ||
+		strings.HasPrefix(p, "/youtubei/") ||
+		strings.HasPrefix(p, "/api/") ||
+		strings.HasPrefix(p, "/pagead/") ||
+		strings.HasPrefix(p, "/pcs/") ||
+		strings.HasPrefix(p, "/ptracking") ||
+		strings.HasPrefix(p, "/generate_204") ||
+		strings.HasPrefix(p, "/csi_204") {
 		return false
 	}
 	if strings.Contains(strings.ToLower(accept), "text/html") {
 		return true
 	}
-	return p == "/" || strings.HasPrefix(p, "/watch") || strings.HasPrefix(p, "/shorts") ||
-		strings.HasPrefix(p, "/embed") || strings.HasPrefix(p, "/results") ||
-		strings.HasPrefix(p, "/feed") || strings.HasPrefix(p, "/@") ||
-		strings.HasPrefix(p, "/channel") || strings.HasPrefix(p, "/playlist") || strings.HasPrefix(p, "/live")
+	for _, ext := range []string{".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".json", ".xml", ".wasm", ".webmanifest"} {
+		if strings.HasSuffix(p, ext) {
+			return false
+		}
+	}
+	// All remaining GET/HEAD paths on YouTube HTML hosts (/, /watch, /shorts, /results, /feed,
+	// /@handle, /channel, /c/, /user/, /playlist, /live, /gaming, /podcasts, /news, /sports, /tv, etc.)
+	// can return HTML and must never negotiate unsupported zstd encoding.
+	return true
 }
 
 func decodeBody(raw []byte, contentEncoding string) ([]byte, error) {
@@ -586,13 +785,16 @@ type upstreamRoundTripper struct {
 	h1Trans     *http.Transport
 }
 
-func (e *Engine) newUpstreamRoundTripper(sessionCtx context.Context, host, targetAddr string, dialers []UpstreamDialFunc) *upstreamRoundTripper {
+func (e *Engine) newUpstreamRoundTripper(sessionCtx context.Context, host, targetAddr, policyKey string, dialers []UpstreamDialFunc) *upstreamRoundTripper {
 	e.mu.RLock()
 	useUTLS := e.useUTLS
 	testTLS := e.upstreamRoot
 	e.mu.RUnlock()
 
 	pKey := dns.NormalizeDomain(host)
+	if policyKey != "" {
+		pKey = pKey + "|p:" + policyKey
+	}
 	if testTLS != nil && targetAddr != "" {
 		// Isolate loopback test servers by targetAddr.
 		pKey = pKey + "|" + targetAddr
@@ -634,26 +836,39 @@ func (u *upstreamRoundTripper) getPooledH2() *http2.ClientConn {
 	return cc
 }
 
-func (u *upstreamRoundTripper) putPooledH2(cc *http2.ClientConn) bool {
+func (u *upstreamRoundTripper) putOrGetPooledH2(cc *http2.ClientConn) (*http2.ClientConn, bool) {
 	u.engine.poolMu.Lock()
 	prev := u.engine.h2Pool[u.poolKey]
 	if prev == nil || !prev.CanTakeNewRequest() {
 		u.engine.h2Pool[u.poolKey] = cc
 		u.engine.poolMu.Unlock()
-		return true
+		return cc, true
 	}
 	u.engine.poolMu.Unlock()
-	return false
+	return prev, false
 }
 
 func (u *upstreamRoundTripper) evictPooledH2(bad *http2.ClientConn) {
+	if bad == nil {
+		return
+	}
+	removed := false
 	u.engine.poolMu.Lock()
 	if u.engine.h2Pool[u.poolKey] == bad {
 		delete(u.engine.h2Pool, u.poolKey)
+		removed = true
 	}
 	u.engine.poolMu.Unlock()
-	if bad != nil {
-		_ = bad.Close()
+	if removed {
+		// Drain gracefully via Shutdown so any other healthy sibling streams on this shared
+		// HTTP/2 connection finish cleanly instead of aborting with ClientConn.Close.
+		go func(c *http2.ClientConn) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := c.Shutdown(ctx); err != nil {
+				_ = c.Close()
+			}
+		}(bad)
 	}
 }
 
@@ -671,9 +886,9 @@ func (u *upstreamRoundTripper) dialTLS(ctx context.Context, offerH2 bool) (net.C
 	for step := 0; step < len(u.dialers); step++ {
 		idx := (startIdx + step) % len(u.dialers)
 		dialFn := u.dialers[idx]
-		attemptTimeout := 5 * time.Second
+		attemptTimeout := 4 * time.Second
 		if step == len(u.dialers)-1 {
-			attemptTimeout = 8 * time.Second
+			attemptTimeout = 7 * time.Second
 		}
 		aCtx, aCancel := context.WithTimeout(ctx, attemptTimeout)
 		conn, alpn, err := u.dialSingleTLS(aCtx, dialFn, addr, offerH2)
@@ -744,11 +959,13 @@ func (u *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		if err == nil {
 			return resp, nil
 		}
-		// Pooled connection went stale or reset; evict it and retry transparently on a fresh socket!
-		u.evictPooledH2(cc)
-		if req.Context().Err() != nil {
+		// Never evict or close the shared HTTP/2 connection when the browser simply canceled
+		// its own request (e.g. tab navigation, scroll abort, or prefetch cancellation).
+		if req.Context().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
+		// Pooled connection went stale or reset; gracefully retire it and retry on a fresh socket!
+		u.evictPooledH2(cc)
 		if req.Body != nil {
 			if req.GetBody == nil {
 				return nil, err
@@ -776,6 +993,11 @@ func (u *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 			if flight.err == nil && flight.cc != nil && flight.cc.CanTakeNewRequest() {
 				return flight.cc.RoundTrip(req)
 			}
+			// Leader already exhausted every upstream dialer/fallback: avoid a thundering herd
+			// of duplicate cold TLS handshakes on outage (only retry on leader cancellation or H1).
+			if flight.err != nil && !errors.Is(flight.err, context.Canceled) {
+				return nil, flight.err
+			}
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
 		}
@@ -791,7 +1013,7 @@ func (u *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		if dialBase == nil {
 			dialBase = context.Background()
 		}
-		dialCtx, cancel := context.WithTimeout(dialBase, 12*time.Second)
+		dialCtx, cancel := context.WithTimeout(dialBase, 15*time.Second)
 		conn, alpn, err := u.dialTLS(dialCtx, true)
 		cancel()
 
@@ -815,13 +1037,16 @@ func (u *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 				close(flight.done)
 				return nil, h2Err
 			}
-			u.putPooledH2(newCC)
-			flight.cc = newCC
+			activeCC, stored := u.putOrGetPooledH2(newCC)
+			if !stored {
+				_ = newCC.Close()
+			}
+			flight.cc = activeCC
 			u.engine.poolMu.Lock()
 			delete(u.engine.h2Inflight, u.poolKey)
 			u.engine.poolMu.Unlock()
 			close(flight.done)
-			return newCC.RoundTrip(req)
+			return activeCC.RoundTrip(req)
 		}
 
 		// Upstream negotiated HTTP/1.1: release any H2 waiters cleanly and run one-shot H1.
@@ -833,7 +1058,7 @@ func (u *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	}
 
 	// Fallback if the coalesced leader returned HTTP/1.1 or failed: dial directly for this request.
-	dialCtx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
+	dialCtx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
 	conn, alpn, err := u.dialTLS(dialCtx, true)
 	cancel()
 	if err != nil {
@@ -845,12 +1070,11 @@ func (u *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 			_ = conn.Close()
 			return nil, h2Err
 		}
-		stored := u.putPooledH2(newCC)
-		resp, rtErr := newCC.RoundTrip(req)
-		if !stored && rtErr != nil {
+		activeCC, stored := u.putOrGetPooledH2(newCC)
+		if !stored {
 			_ = newCC.Close()
 		}
-		return resp, rtErr
+		return activeCC.RoundTrip(req)
 	}
 	return u.roundTripOneShotH1(req, conn)
 }
@@ -1005,4 +1229,9 @@ func stripPort(hostport string) string {
 		return h
 	}
 	return hostport
+}
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
 }

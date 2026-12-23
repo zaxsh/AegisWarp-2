@@ -224,6 +224,18 @@ func TestNetShieldAllowlistPathRejectionCanariesAndSurrogates(t *testing.T) {
 		t.Fatal("expected pure DNS adblock rule real-ad-server.example to block subdomains")
 	}
 
+	// Verify shared Anycast IP correlation retains earlier domains for predicate matching.
+	corr := NewCorrelationTable(64)
+	sharedIP := netip.MustParseAddr("142.250.187.174")
+	corr.Record(sharedIP, "www.youtube.com", 5*time.Minute, false)
+	corr.Record(sharedIP, "www.google.com", 5*time.Minute, false)
+	if latest, ok := corr.LookupIP(sharedIP); !ok || latest != "www.google.com" {
+		t.Fatalf("expected LookupIP to return latest domain www.google.com, got %q ok=%v", latest, ok)
+	}
+	if yt, ok := corr.FindDomainForIP(sharedIP, func(d string) bool { return d == "www.youtube.com" }); !ok || yt != "www.youtube.com" {
+		t.Fatalf("expected FindDomainForIP to still find shared www.youtube.com, got %q ok=%v", yt, ok)
+	}
+
 	// Verify DNS server DoH canary NXDOMAIN, VirtualSurrogateIP routing, and YouTube TypeHTTPS strip.
 	cfg := config.DefaultSettings().DNS
 	srv := NewServer(cfg, ns, NewUpstreamResolver(cfg, nil), nil, nil)

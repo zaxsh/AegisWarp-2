@@ -5,10 +5,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,12 +44,39 @@ type serviceRuntime struct {
 	logger     *logging.RingLogger
 }
 
+type ringLogBridge struct {
+	logger    *logging.RingLogger
+	component string
+}
+
+func (b ringLogBridge) Write(p []byte) (int, error) {
+	if b.logger != nil {
+		for _, line := range strings.Split(strings.ReplaceAll(string(p), "\r\n", "\n"), "\n") {
+			msg := strings.TrimSpace(line)
+			if msg == "" {
+				continue
+			}
+			lower := strings.ToLower(msg)
+			if strings.Contains(lower, "fail") || strings.Contains(lower, "error") || strings.Contains(lower, "timed out") || strings.Contains(lower, "fallback") {
+				b.logger.Warn(b.component, "%s", msg)
+			} else {
+				b.logger.Info(b.component, "%s", msg)
+			}
+		}
+	}
+	return len(p), nil
+}
+
 func startServiceRuntime(isSCM bool) (*serviceRuntime, error) {
 	// Tune Go GC for low tail-latency packet forwarding with bounded memory footprint.
 	debug.SetMemoryLimit(512 << 20) // 512 MiB soft cap
 	debug.SetGCPercent(200)
 
 	logger := logging.NewRingLogger(logging.DefaultCapacity)
+	// Forward golang.zx2c4.com/wintun C-callback logs (which write to stdlib log.Default())
+	// into the live RingLogger so Windows Service mode never drops Wintun diagnostics.
+	log.SetFlags(0)
+	log.SetOutput(ringLogBridge{logger: logger, component: "wintun"})
 	dataDir := config.DataDir(isSCM)
 	_ = os.MkdirAll(dataDir, 0o700)
 

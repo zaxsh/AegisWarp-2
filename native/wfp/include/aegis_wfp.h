@@ -74,6 +74,7 @@ extern "C" {
 #define AEGIS_WEIGHT_ENDPOINT      13u
 #define AEGIS_WEIGHT_DNS_RESOLVER  10u
 #define AEGIS_WEIGHT_BLOCK_OUT_DNS  8u
+#define AEGIS_WEIGHT_LAN            6u
 #define AEGIS_WEIGHT_BLOCK_IPV6     2u
 #define AEGIS_WEIGHT_BLOCK_ALL      1u
 

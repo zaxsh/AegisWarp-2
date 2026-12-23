@@ -62,6 +62,11 @@ void TestStrictWeightHierarchyAndZeroMaskOmission() {
     policy.dnsResolvers = resolvers;
     policy.dnsResolverCount = 2;
 
+    const wchar_t* splitApp = L"C:\\Windows\\System32\\ping.exe";
+    policy.splitTunnelMode = AEGIS_SPLIT_EXCLUDE;
+    policy.splitAppPaths = &splitApp;
+    policy.splitAppPathCount = 1;
+
     uint32_t count = 0;
     Expect(AegisWfpDryRunPolicy(&policy, nullptr, 0, &count) == AEGIS_WFP_OK, "DryRun count failed");
     Expect(count > 10, "Expected >10 planned rules");
@@ -70,7 +75,7 @@ void TestStrictWeightHierarchyAndZeroMaskOmission() {
     Expect(AegisWfpDryRunPolicy(&policy, rules.data(), count, &count) == AEGIS_WFP_OK, "DryRun fetch failed");
 
     bool seen16 = false, seen15 = false, seen14 = false, seen13 = false;
-    bool seen10Udp53 = false, seen10Tcp53 = false, seen8 = false, seen2Out = false, seen2In = false, seen1 = false;
+    bool seen10Udp53 = false, seen10Tcp53 = false, seen8 = false, seen6Lan = false, seen2Out = false, seen2In = false, seen1 = false;
     bool seenLoopbackV6In = false;
 
     for (const auto& r : rules) {
@@ -90,6 +95,18 @@ void TestStrictWeightHierarchyAndZeroMaskOmission() {
         }
         if (r.weight == AEGIS_WEIGHT_LAN_AND_SPLIT) {
             seen14 = true;
+            Expect(r.hasAppId == 1, "Weight 14 must contain only split-exclude app permits");
+        }
+        if (r.weight == AEGIS_WEIGHT_LAN) {
+            seen6Lan = true;
+            Expect(r.action == AEGIS_ACTION_PERMIT, "Weight 6 LAN rule must be permit");
+            Expect(r.weight < AEGIS_WEIGHT_BLOCK_OUT_DNS && r.weight > AEGIS_WEIGHT_BLOCK_IPV6,
+                   "LAN permits must sit strictly below BlockOutsideDns and above BlockIpv6");
+        }
+        if (std::strncmp(r.ruleName, "PermitLan", 9) == 0 ||
+            std::strcmp(r.ruleName, "PermitApipa") == 0 ||
+            std::strcmp(r.ruleName, "PermitMdnsV4") == 0) {
+            Expect(r.weight == AEGIS_WEIGHT_LAN, "LAN permit must not outrank BlockOutsideDns (Weight 8)");
         }
         if (r.weight == AEGIS_WEIGHT_ENDPOINT) {
             seen13 = true;
@@ -123,10 +140,11 @@ void TestStrictWeightHierarchyAndZeroMaskOmission() {
     Expect(seen16, "Missing Weight 16 daemon permit");
     Expect(seen15, "Missing Weight 15 core permits");
     Expect(seenLoopbackV6In, "Missing Weight 15 inbound IPv6 loopback permit");
-    Expect(seen14, "Missing Weight 14 LAN permits");
+    Expect(seen14, "Missing Weight 14 split-exclude permit");
     Expect(seen13, "Missing Weight 13 tunnel endpoint permit");
     Expect(seen10Udp53 && seen10Tcp53, "Missing Weight 10 strict UDP/53 + TCP/53 resolver permits");
     Expect(seen8, "Missing Weight 8 outside DNS block");
+    Expect(seen6Lan, "Missing Weight 6 LAN permits");
     Expect(seen2Out && seen2In, "Missing Weight 2 IPv6 connect + recv_accept leak blocks");
     Expect(seen1, "Missing Weight 1 catch-all outbound block");
 }

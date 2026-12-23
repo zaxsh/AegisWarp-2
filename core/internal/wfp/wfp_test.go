@@ -71,6 +71,8 @@ func TestCompiledDLLLoadExportsAndPolicyInvariants(t *testing.T) {
 			{Prefix: netip.MustParsePrefix("1.1.1.1/32")},
 			{Prefix: netip.MustParsePrefix("2606:4700:4700::1111/128")}, // MUST be suppressed when BlockIPv6Leaks=true
 		},
+		SplitTunnelMode: config.SplitTunnelExclude,
+		SplitAppPaths:   []string{`C:\Windows\System32\ping.exe`},
 	}
 
 	rules, err := eng.DryRunPolicy(spec)
@@ -102,9 +104,17 @@ func TestCompiledDLLLoadExportsAndPolicyInvariants(t *testing.T) {
 				t.Fatalf("IPv6 DNS resolver permit %s leaked while BlockIPv6Leaks=true", r.Name())
 			}
 		}
+		// Invariant 4: LAN permits MUST sit strictly below BlockOutsideDns (Weight 8) so allowLan=1
+		// cannot bypass port-53 DNS leak blocking.
+		name := r.Name()
+		if name == "PermitLan10" || name == "PermitLan172" || name == "PermitLan192" || name == "PermitApipa" || name == "PermitMdnsV4" || name == "PermitLanLinkLocalV6" {
+			if r.Weight != WeightLAN || r.Weight >= WeightBlockOutDNS {
+				t.Fatalf("LAN permit %s has weight %d; must equal WeightLAN (%d) < WeightBlockOutDNS (%d)", name, r.Weight, WeightLAN, WeightBlockOutDNS)
+			}
+		}
 	}
 
-	// Verify complete rule weight hierarchy 16/15/14/13/10/8/2/1.
+	// Verify complete rule weight hierarchy 16/15/14/13/10/8/6/2/1.
 	for _, w := range []uint8{
 		WeightDaemonApp,
 		WeightCoreAllow,
@@ -112,6 +122,7 @@ func TestCompiledDLLLoadExportsAndPolicyInvariants(t *testing.T) {
 		WeightEndpoint,
 		WeightDNSResolver,
 		WeightBlockOutDNS,
+		WeightLAN,
 		WeightBlockIPv6,
 		WeightBlockAll,
 	} {
@@ -137,5 +148,35 @@ func TestCompiledDLLLoadExportsAndPolicyInvariants(t *testing.T) {
 	}
 	if len(dynCloseRules) != 0 {
 		t.Fatalf("expected 0 rules for KillSwitchCloseDynamic, got %d", len(dynCloseRules))
+	}
+}
+
+func TestValidateEnvDLLPathRejectsUnsafePaths(t *testing.T) {
+	bad := []string{
+		"",
+		`\\attacker\share\aegis_wfp.dll`,
+		`//attacker/share/aegis_wfp.dll`,
+		`\\.\pipe\aegis_wfp.dll`,
+		`relative\aegis_wfp.dll`,
+		`C:\temp\evil.dll`,
+		"C:\\temp\\aegis_wfp.dll\x00.txt",
+	}
+	for _, p := range bad {
+		if _, err := validateEnvDLLPath(p); err == nil {
+			t.Fatalf("expected validateEnvDLLPath(%q) to fail", p)
+		}
+	}
+
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "aegis_wfp.dll")
+	if err := os.WriteFile(goodPath, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("write stub: %v", err)
+	}
+	got, err := validateEnvDLLPath(goodPath)
+	if err != nil {
+		t.Fatalf("expected valid path %q to pass, got %v", goodPath, err)
+	}
+	if got != filepath.Clean(goodPath) {
+		t.Fatalf("got=%q want=%q", got, filepath.Clean(goodPath))
 	}
 }

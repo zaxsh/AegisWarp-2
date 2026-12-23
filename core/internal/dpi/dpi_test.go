@@ -3,9 +3,12 @@ package dpi
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -19,6 +22,7 @@ import (
 
 	"github.com/aegiswarp/aegiswarp-2/core/internal/config"
 	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/hkdf"
 )
 
 // recordingConn captures each individual Write() slice on the wire so tests can prove
@@ -437,5 +441,138 @@ func TestQUICFragmentGapAndNullByteSNIRejected(t *testing.T) {
 
 	if info, err := ParseClientHelloHandshake(hs); err == nil {
 		t.Fatalf("expected NUL-corrupted SNI to be rejected, got %q", info.ServerName)
+	}
+}
+
+func buildTestQUICV1InitialPacket(t *testing.T, dcid []byte, pn uint32, cryptoOffset int, cryptoChunk []byte) []byte {
+	t.Helper()
+
+	var plaintext bytes.Buffer
+	plaintext.WriteByte(0x06) // CRYPTO frame
+	writeTestQUICVarInt(&plaintext, uint64(cryptoOffset))
+	writeTestQUICVarInt(&plaintext, uint64(len(cryptoChunk)))
+	plaintext.Write(cryptoChunk)
+	for plaintext.Len() < 32 {
+		plaintext.WriteByte(0x00) // PADDING
+	}
+
+	initialSecret := hkdf.Extract(sha256.New, dcid, quicV1InitialSalt)
+	clientSecret, err := hkdfExpandLabel(initialSecret, "client in", 32)
+	if err != nil {
+		t.Fatalf("hkdf client in: %v", err)
+	}
+	key, _ := hkdfExpandLabel(clientSecret, "quic key", 16)
+	iv, _ := hkdfExpandLabel(clientSecret, "quic iv", 12)
+	hpKey, _ := hkdfExpandLabel(clientSecret, "quic hp", 16)
+
+	pnLen := 2
+	payloadLen := pnLen + plaintext.Len() + 16 // PN + ciphertext + 16-byte GCM tag
+
+	var hdr bytes.Buffer
+	hdr.WriteByte(0xC0 | byte(pnLen-1)) // Long Header | Fixed | Initial | PN len
+	_ = binary.Write(&hdr, binary.BigEndian, uint32(quicVersion1))
+	hdr.WriteByte(byte(len(dcid)))
+	hdr.Write(dcid)
+	hdr.WriteByte(0) // SCID len
+	hdr.WriteByte(0) // Token len
+	writeTestQUICVarInt(&hdr, uint64(payloadLen))
+	pnOffset := hdr.Len()
+	hdr.WriteByte(byte(pn >> 8))
+	hdr.WriteByte(byte(pn))
+
+	aad := hdr.Bytes()
+	nonce := make([]byte, 12)
+	copy(nonce, iv)
+	nonce[10] ^= byte(pn >> 8)
+	nonce[11] ^= byte(pn)
+
+	blk, _ := aes.NewCipher(key)
+	aead, _ := cipher.NewGCM(blk)
+	ct := aead.Seal(nil, nonce, plaintext.Bytes(), aad)
+
+	pkt := make([]byte, len(aad)+len(ct))
+	copy(pkt, aad)
+	copy(pkt[len(aad):], ct)
+
+	// Apply RFC 9001 header protection using sample at pnOffset+4.
+	hpBlk, _ := aes.NewCipher(hpKey)
+	var mask [16]byte
+	hpBlk.Encrypt(mask[:], pkt[pnOffset+4:pnOffset+20])
+	pkt[0] ^= mask[0] & 0x0f
+	for i := 0; i < pnLen; i++ {
+		pkt[pnOffset+i] ^= mask[1+i]
+	}
+	return pkt
+}
+
+func writeTestQUICVarInt(buf *bytes.Buffer, v uint64) {
+	switch {
+	case v < 64:
+		buf.WriteByte(byte(v))
+	case v < 16384:
+		buf.WriteByte(byte(0x40 | (v >> 8)))
+		buf.WriteByte(byte(v))
+	default:
+		buf.WriteByte(byte(0x80 | (v >> 24)))
+		buf.WriteByte(byte(v >> 16))
+		buf.WriteByte(byte(v >> 8))
+		buf.WriteByte(byte(v))
+	}
+}
+
+func TestExtractQUICInitialSNIMultiSplitClientHello(t *testing.T) {
+	// Build a valid TLS 1.3 ClientHello handshake where a 1200-byte dummy key_share extension
+	// precedes SNI (simulating Chrome X25519MLKEM768 + TLS extension permutation).
+	const wantSNI = "www.youtube.com"
+	dummyKeyShareLen := 1200
+	sniBodyLen := 2 + 1 + 2 + len(wantSNI)
+	extsLen := (4 + dummyKeyShareLen) + (4 + sniBodyLen)
+	bodyLen := 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extsLen
+	hs := make([]byte, 4+bodyLen)
+	hs[0] = 0x01
+	hs[1] = byte(bodyLen >> 16)
+	hs[2] = byte(bodyLen >> 8)
+	hs[3] = byte(bodyLen)
+	pos := 4
+	hs[pos], hs[pos+1] = 0x03, 0x03
+	pos += 34
+	hs[pos] = 0
+	pos++
+	binary.BigEndian.PutUint16(hs[pos:pos+2], 2)
+	pos += 4
+	hs[pos] = 1
+	pos += 2
+	binary.BigEndian.PutUint16(hs[pos:pos+2], uint16(extsLen))
+	pos += 2
+	// Extension 1: huge key_share (0x0033) pushing SNI past the 1st QUIC Initial datagram!
+	binary.BigEndian.PutUint16(hs[pos:pos+2], 0x0033)
+	binary.BigEndian.PutUint16(hs[pos+2:pos+4], uint16(dummyKeyShareLen))
+	pos += 4 + dummyKeyShareLen
+	// Extension 2: server_name (0x0000)
+	binary.BigEndian.PutUint16(hs[pos:pos+2], 0x0000)
+	binary.BigEndian.PutUint16(hs[pos+2:pos+4], uint16(sniBodyLen))
+	pos += 4
+	binary.BigEndian.PutUint16(hs[pos:pos+2], uint16(1+2+len(wantSNI)))
+	pos += 2
+	hs[pos] = 0x00
+	pos++
+	binary.BigEndian.PutUint16(hs[pos:pos+2], uint16(len(wantSNI)))
+	pos += 2
+	copy(hs[pos:], wantSNI)
+
+	splitAt := 1100
+	dcid := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04}
+	pkt1 := buildTestQUICV1InitialPacket(t, dcid, 1, 0, hs[:splitAt])
+	pkt2 := buildTestQUICV1InitialPacket(t, dcid, 2, splitAt, hs[splitAt:])
+
+	if _, err := ExtractQUICInitialSNI(pkt1); err == nil {
+		t.Fatal("expected single truncated QUIC Initial packet to fail SNI extraction")
+	}
+	got, err := ExtractQUICInitialSNIMulti([][]byte{pkt1, pkt2})
+	if err != nil {
+		t.Fatalf("ExtractQUICInitialSNIMulti failed on split ML-KEM ClientHello: %v", err)
+	}
+	if got != wantSNI {
+		t.Fatalf("expected SNI %q, got %q", wantSNI, got)
 	}
 }

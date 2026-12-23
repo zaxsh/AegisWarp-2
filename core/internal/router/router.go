@@ -284,7 +284,26 @@ func (r *SmartRouter) HandleTCP(ctx context.Context, clientConn net.Conn, meta t
 
 	// Peek initial client payload with port-aware timeout and full TLS 1.3 record reassembly
 	// (handles multi-segment PQ ML-KEM ClientHellos cleanly without truncating SNI).
-	initialPayload := peekInitialPayloadForPort(clientConn, meta.DstPort)
+	initialPayload, clientClosed := peekInitialPayloadForPort(clientConn, meta.DstPort)
+	if clientClosed {
+		return
+	}
+
+	netShieldActive := r.dnsServer != nil && settings.NetShield != config.NetShieldOff
+
+	// Preconnect / delayed-ClientHello guard for Content Shield & Surrogate port-443 flows:
+	// Browsers open speculative TCP/443 sockets to Google/YouTube IPs and often wait >250ms
+	// before sending TLS ClientHello. Port 443 on these IPs is strictly client-speaks-first HTTPS,
+	// so wait cleanly for the ClientHello (or EOF/cancel) instead of falling through with isTLS=false
+	// and leaking an unfiltered Direct bypass to www.youtube.com while NetShield blocks ad hosts!
+	if len(initialPayload) == 0 && meta.DstPort == 443 && netShieldActive && shieldEng != nil && shieldEng.IsReady() &&
+		(meta.DstIP == virtualSurrogateIP || r.isContentShieldCandidateIP(meta.DstIP, settings)) {
+		waitPayload, waitClosed := peekInitialPayloadWithContext(ctx, clientConn, 15*time.Second)
+		if waitClosed || len(waitPayload) == 0 {
+			return
+		}
+		initialPayload = waitPayload
+	}
 
 	domain := ""
 	isTLS := false
@@ -292,6 +311,12 @@ func (r *SmartRouter) HandleTCP(ctx context.Context, clientConn net.Conn, meta t
 		isTLS = true
 		if info.ServerName != "" {
 			domain = dns.NormalizeDomain(info.ServerName)
+			// Backfill DNS CorrelationTable from TLS SNI so browsers with pre-cached DNS IPs
+			// (e.g. Chrome kept open across a service restart) still correlate this IP for
+			// HandleUDP QUIC-to-TCP fallback and delayed-preconnect guards!
+			if r.dnsServer != nil && meta.DstIP.IsValid() && meta.DstIP != virtualSurrogateIP {
+				r.dnsServer.Correlation().Record(meta.DstIP, domain, 5*time.Minute, false)
+			}
 		}
 	} else if host := dpi.ExtractHTTPHost(initialPayload); host != "" {
 		domain = dns.NormalizeDomain(host)
@@ -310,7 +335,6 @@ func (r *SmartRouter) HandleTCP(ctx context.Context, clientConn net.Conn, meta t
 		cachedRec, hasCached = r.cache.Get(domain)
 	}
 
-	netShieldActive := r.dnsServer != nil && settings.NetShield != config.NetShieldOff
 	pinnedDirect := hasCached && cachedRec.Pinned && cachedRec.Route == RouteDirect
 
 	// 1. Virtual Surrogate Sinkhole (10.64.0.3) or Surrogate host caught via SNI (even if DNS bypassed):
@@ -362,7 +386,8 @@ func (r *SmartRouter) HandleTCP(ctx context.Context, clientConn net.Conn, meta t
 		wrapped := &prependReaderConn{Conn: clientConn, prefix: initialPayload}
 		altAddrs := r.altTargetAddrs(domain, meta)
 		shieldDialers := r.makeShieldUpstreamDialers(decision, allowEscalate, settings, directFn, tunnelFn, altAddrs)
-		shieldEng.HandleYouTubeTLS(ctx, wrapped, domain, targetAddr, meta.EnsureProcessPath(), shieldDialers...)
+		policyKey := string(settings.Mode) + "|" + string(decision) + "|" + strconv.FormatBool(settings.DPI.Enabled) + "|" + strconv.FormatBool(allowEscalate) + "|" + strconv.FormatBool(tunnelFn != nil)
+		shieldEng.HandleYouTubeTLSWithPolicy(ctx, wrapped, domain, targetAddr, meta.EnsureProcessPath(), policyKey, shieldDialers...)
 		return
 	}
 
@@ -440,10 +465,42 @@ func (r *SmartRouter) HandleUDP(ctx context.Context, clientConn net.Conn, meta t
 	firstPkt := buf[:n]
 
 	domain := ""
+	sniExtracted := ""
+	var extraPkts [][]byte
 	if meta.DstPort == 443 && dpi.IsQUICInitial(firstPkt) {
-		if sni, sErr := dpi.ExtractQUICInitialSNI(firstPkt); sErr == nil && sni != "" {
-			domain = dns.NormalizeDomain(sni)
+		sni, sErr := dpi.ExtractQUICInitialSNI(firstPkt)
+		if sErr == nil && sni != "" {
+			sniExtracted = dns.NormalizeDomain(sni)
+			domain = sniExtracted
+		} else if errors.Is(sErr, dpi.ErrNoSNIExtension) || errors.Is(sErr, dpi.ErrNotTLSClientHello) {
+			// Post-Quantum ML-KEM QUIC Initial ClientHellos (>1200 bytes) split their CRYPTO frame
+			// across 2+ UDP datagrams (especially with Chrome TLS extension permutation). Briefly
+			// collect up to 4 sibling Initial datagrams to reassemble SNI losslessly.
+			allPkts := make([][]byte, 1, 5)
+			allPkts[0] = firstPkt
+			extraBuf := make([]byte, 4096)
+			deadline := time.Now().Add(80 * time.Millisecond)
+			for len(extraPkts) < 4 {
+				_ = clientConn.SetReadDeadline(deadline)
+				m, rErr := clientConn.Read(extraBuf)
+				if rErr != nil || m == 0 {
+					break
+				}
+				cp := make([]byte, m)
+				copy(cp, extraBuf[:m])
+				extraPkts = append(extraPkts, cp)
+				allPkts = append(allPkts, cp)
+				if multiSNI, mErr := dpi.ExtractQUICInitialSNIMulti(allPkts); mErr == nil && multiSNI != "" {
+					sniExtracted = dns.NormalizeDomain(multiSNI)
+					domain = sniExtracted
+					break
+				}
+			}
+			_ = clientConn.SetReadDeadline(time.Time{})
 		}
+	}
+	if sniExtracted != "" && r.dnsServer != nil && meta.DstIP.IsValid() && meta.DstIP != virtualSurrogateIP {
+		r.dnsServer.Correlation().Record(meta.DstIP, sniExtracted, 5*time.Minute, false)
 	}
 	if domain == "" && r.dnsServer != nil && meta.DstIP.IsValid() && meta.DstIP != virtualSurrogateIP {
 		if d, ok := r.dnsServer.Correlation().LookupIP(meta.DstIP); ok {
@@ -451,10 +508,33 @@ func (r *SmartRouter) HandleUDP(ctx context.Context, clientConn net.Conn, meta t
 		}
 	}
 
+	// Shared Google Anycast IP defense: if SNI was NOT visible in the UDP packet(s) (e.g. a
+	// Short Header packet from a pre-existing HTTP/3 session or an unreadable Initial) and this IP
+	// was recently resolved for any YouTube Content Shield host, treat the UDP/443 flow as a
+	// YouTube QUIC candidate so browsers fall back cleanly to TCP/443 where full ClientHello SNI
+	// accurately distinguishes YouTube (Content Shield) from non-YouTube Google hosts (Direct).
+	ytQUICHost := ""
+	if shield.IsYouTubeFilteredHost(domain) {
+		ytQUICHost = domain
+	} else if sniExtracted == "" && meta.DstPort == 443 && r.dnsServer != nil && meta.DstIP.IsValid() && meta.DstIP != virtualSurrogateIP {
+		if ytDom, ok := r.dnsServer.Correlation().FindDomainForIP(meta.DstIP, shield.IsYouTubeFilteredHost); ok {
+			ytQUICHost = ytDom
+			if domain == "" {
+				domain = ytDom
+			}
+		}
+	}
+
 	var cachedRec DomainRecord
 	var hasCached bool
 	if domain != "" && r.cache != nil {
 		cachedRec, hasCached = r.cache.Get(domain)
+	}
+	ytPinnedDirect := hasCached && cachedRec.Pinned && cachedRec.Route == RouteDirect
+	if !ytPinnedDirect && ytQUICHost != "" && ytQUICHost != domain && r.cache != nil {
+		if ytRec, ok := r.cache.Get(ytQUICHost); ok && ytRec.Pinned && ytRec.Route == RouteDirect {
+			ytPinnedDirect = true
+		}
 	}
 
 	netShieldActive := r.dnsServer != nil && settings.NetShield != config.NetShieldOff
@@ -496,7 +576,20 @@ func (r *SmartRouter) HandleUDP(ctx context.Context, clientConn net.Conn, meta t
 
 	// 4. YouTube Content Shield QUIC-to-TCP fallback in ALL 3 modes (including FullAnycastPrivacy!)
 	//    so browsers never bypass YouTube ad-stripping via HTTP/3 QUIC.
-	if netShieldActive && !pinnedDirect && meta.DstPort == 443 && shieldEng != nil && shield.IsYouTubeFilteredHost(domain) && shieldEng.ShouldInterceptYouTube(domain, meta.EnsureProcessPath()) {
+	if netShieldActive && !ytPinnedDirect && meta.DstPort == 443 && shieldEng != nil && ytQUICHost != "" && shieldEng.ShouldInterceptYouTube(ytQUICHost, meta.EnsureProcessPath()) {
+		udpRelayBufPool.Put(bufPtr)
+		return
+	}
+
+	// 4b. Pre-existing QUIC 1-RTT Short-Header / 0-RTT session guard on UDP/443:
+	//     If a browser kept an HTTP/3 QUIC session alive across a service start/restart (before
+	//     DNS/SNI populated CorrelationTable), its first Wintun-captured UDP/443 packet is a
+	//     non-Initial QUIC packet (Short Header 0x40..0x7F or Long Header 0-RTT/Handshake) with
+	//     no visible SNI and unknown domain. Dropping this stale flow forces the browser to open
+	//     a fresh connection (TCP/443 Content Shield for YouTube, or fresh QUIC Initial for other sites).
+	if netShieldActive && meta.DstPort == 443 && sniExtracted == "" && domain == "" &&
+		shieldEng != nil && shieldEng.IsReady() && settings.ContentShield.YouTubeAdBlock &&
+		isNonInitialQUICPacket(firstPkt) {
 		udpRelayBufPool.Put(bufPtr)
 		return
 	}
@@ -559,6 +652,11 @@ func (r *SmartRouter) HandleUDP(ctx context.Context, clientConn net.Conn, meta t
 	udpRelayBufPool.Put(bufPtr)
 	if wErr != nil {
 		return
+	}
+	for _, pkt := range extraPkts {
+		if _, ewErr := upstream.Write(pkt); ewErr != nil {
+			return
+		}
 	}
 	if domain != "" {
 		r.recordRecent(domain, decision, false, reason)
@@ -633,12 +731,27 @@ func (r *SmartRouter) decideRoute(
 		if domain != "" && r.catalog.Match(domain) {
 			return RouteDirect, false, "residential-catalog"
 		}
+		if domain != "" && isYouTubeMediaHost(domain) {
+			if r.youtubeControlUsesTunnel() {
+				if !r.peekCanAttemptTunnel() {
+					if s.DPI.Enabled {
+						return RouteDpiBypass, true, "tunnel-circuit-bypass-dpi"
+					}
+					return RouteDirect, true, "tunnel-circuit-bypass-direct"
+				}
+				return RouteAnycastTunnel, true, "youtube-media-affinity"
+			}
+			if hasCached && cachedRec.Route == RouteDpiBypass {
+				return RouteDpiBypass, true, "cached-dpi"
+			}
+			return RouteDirect, true, "smart-direct"
+		}
 		if hasCached {
 			if cachedRec.Route == RouteDpiBypass {
 				return RouteDpiBypass, true, "cached-dpi"
 			}
 			if cachedRec.Route == RouteAnycastTunnel {
-				if !r.canAttemptTunnel() {
+				if !r.peekCanAttemptTunnel() {
 					// Dead/throttled tunnel circuit breaker open: skip dead tunnel and use DPI-Bypass/Direct immediately!
 					if s.DPI.Enabled {
 						return RouteDpiBypass, true, "tunnel-circuit-bypass-dpi"
@@ -745,6 +858,9 @@ func (r *SmartRouter) dialWithSelfHealing(
 	tryTunnel := func() (net.Conn, error) {
 		if s.Mode == config.ModeZeroVpnIpAccelerator || tunnelFn == nil {
 			return nil, errors.New("tunnel unavailable in current mode")
+		}
+		if s.Mode == config.ModeSmartHybrid && !r.canAttemptTunnel() {
+			return nil, errors.New("tunnel circuit open")
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
@@ -961,8 +1077,10 @@ func (r *SmartRouter) dialWithSelfHealing(
 	}
 
 	// Self-Healing Escalation Step 3: AnycastTunnel (SmartHybrid only; respects circuit breaker +
-	// anti-false-VPN hysteresis so transient TCP glitches never hijack healthy sites onto WARP!).
-	if s.Mode == config.ModeSmartHybrid && tunnelFn != nil && r.canAttemptTunnel() {
+	// anti-false-VPN hysteresis + YouTube media IP-affinity so transient TCP glitches never hijack
+	// healthy sites or IP-bound googlevideo.com streams onto WARP and trigger HTTP 403 errors!).
+	ytMediaDirectPinned := domain != "" && isYouTubeMediaHost(domain) && !r.youtubeControlUsesTunnel()
+	if s.Mode == config.ModeSmartHybrid && tunnelFn != nil && !ytMediaDirectPinned && r.peekCanAttemptTunnel() {
 		recentlyDirect := domain != "" && r.wasRecentlyDirectOK(domain)
 		blipActive := isTimeoutError(firstErr) && r.isNetworkBlipActive()
 		streak := 1
@@ -1188,27 +1306,140 @@ func isWebOrTLSPort(port uint16) bool {
 	}
 }
 
-func peekInitialPayloadForPort(conn net.Conn, dstPort uint16) []byte {
+func (r *SmartRouter) isContentShieldCandidateIP(ip netip.Addr, s config.Settings) bool {
+	if !ip.IsValid() || r.dnsServer == nil {
+		return false
+	}
+	corr := r.dnsServer.Correlation()
+	if s.ContentShield.YouTubeAdBlock {
+		if _, ok := corr.FindDomainForIP(ip, shield.IsYouTubeFilteredHost); ok {
+			return true
+		}
+	}
+	if s.ContentShield.StealthSurrogates {
+		if _, ok := corr.FindDomainForIP(ip, shield.IsSurrogateHost); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isYouTubeMediaHost reports whether domain is a YouTube media CDN hostname whose signed
+// videoplayback URLs are cryptographically bound to the client IP that fetched www.youtube.com.
+func isYouTubeMediaHost(domain string) bool {
+	d := dns.NormalizeDomain(domain)
+	return d == "googlevideo.com" ||
+		strings.HasSuffix(d, ".googlevideo.com") ||
+		strings.HasSuffix(d, ".c.youtube.com")
+}
+
+// youtubeControlUsesTunnel reports whether YouTube's primary control/HTML host is currently
+// routed via Engine B AnycastTunnel so SmartHybrid keeps media CDN egress IP aligned.
+func (r *SmartRouter) youtubeControlUsesTunnel() bool {
+	if r.cache == nil {
+		return false
+	}
+	for _, h := range []string{"www.youtube.com", "m.youtube.com", "music.youtube.com"} {
+		if rec, ok := r.cache.Get(h); ok && rec.Route == RouteAnycastTunnel {
+			return true
+		}
+	}
+	return false
+}
+
+func peekInitialPayloadForPort(conn net.Conn, dstPort uint16) ([]byte, bool) {
 	if isServerSpeaksFirstPort(dstPort) {
-		return nil
+		return nil, false
 	}
 	wait := 60 * time.Millisecond
 	if isWebOrTLSPort(dstPort) {
 		wait = 250 * time.Millisecond
 	}
-	return peekInitialPayload(conn, wait)
+	return peekInitialPayloadWithStatus(conn, wait)
 }
 
-// peekInitialPayload reads the initial client payload and, if it begins with a TLS Handshake
-// record (0x16 0x03 0x00..0x04), loops briefly to reassemble the complete TLS record across
-// multiple TCP segments (required for Post-Quantum ML-KEM TLS 1.3 ClientHellos > 1460 bytes).
 func peekInitialPayload(conn net.Conn, wait time.Duration) []byte {
+	payload, _ := peekInitialPayloadWithStatus(conn, wait)
+	return payload
+}
+
+// peekInitialPayloadWithContext waits up to wait (or until ctx cancellation / client close)
+// for the first client bytes on a client-speaks-first TLS port and reassembles full TLS records.
+func peekInitialPayloadWithContext(ctx context.Context, conn net.Conn, wait time.Duration) ([]byte, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	var done chan struct{}
+	var watchDone chan struct{}
+	if ctx != nil && ctx.Done() != nil {
+		done = make(chan struct{})
+		watchDone = make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-ctx.Done():
+				_ = conn.SetReadDeadline(time.Unix(1, 0))
+			case <-done:
+			}
+		}()
+	}
+
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if done != nil {
+		close(done)
+		<-watchDone
+	}
+	if n <= 0 {
+		_ = conn.SetReadDeadline(time.Time{})
+		if ctx != nil && ctx.Err() != nil {
+			return nil, true
+		}
+		if err != nil && !isTimeoutError(err) {
+			return nil, true
+		}
+		return nil, false
+	}
+	return finishPeekTLSRecord(conn, buf, n, err), false
+}
+
+// peekInitialPayloadWithStatus reads the initial client payload and reports whether the client
+// socket already closed/errored before sending any bytes. If the payload begins with a TLS
+// Handshake record (0x16 0x03 0x00..0x04), it loops briefly to reassemble the complete TLS record
+// across multiple TCP segments (required for Post-Quantum ML-KEM TLS 1.3 ClientHellos > 1460 bytes).
+func peekInitialPayloadWithStatus(conn net.Conn, wait time.Duration) ([]byte, bool) {
 	_ = conn.SetReadDeadline(time.Now().Add(wait))
 	buf := make([]byte, 4096)
 	n, err := conn.Read(buf)
 	if n <= 0 {
 		_ = conn.SetReadDeadline(time.Time{})
-		return nil
+		if err != nil && !isTimeoutError(err) {
+			return nil, true
+		}
+		return nil, false
+	}
+	return finishPeekTLSRecord(conn, buf, n, err), false
+}
+
+func finishPeekTLSRecord(conn net.Conn, buf []byte, n int, err error) []byte {
+	const contWindow = 500 * time.Millisecond
+	contDeadline := time.Now().Add(contWindow)
+
+	// Handle tiny 1..4-byte first TCP segments starting a TLS handshake record so we always
+	// read the full 5-byte TLS record header before calculating the expected record length.
+	if err == nil && n > 0 && n < 5 && buf[0] == 0x16 {
+		_ = conn.SetReadDeadline(contDeadline)
+		for n < 5 {
+			m, rErr := conn.Read(buf[n:5])
+			if m > 0 {
+				n += m
+			}
+			if rErr != nil {
+				err = rErr
+				break
+			}
+		}
 	}
 
 	// Reassemble multi-segment TLS handshake records (e.g. Chrome/Edge X25519MLKEM768 ClientHello).
@@ -1225,7 +1456,6 @@ func peekInitialPayload(conn net.Conn, wait time.Duration) []byte {
 				copy(bigger, buf[:n])
 				buf = bigger
 			}
-			contDeadline := time.Now().Add(150 * time.Millisecond)
 			_ = conn.SetReadDeadline(contDeadline)
 			for n < want {
 				m, rErr := conn.Read(buf[n:want])
@@ -1340,6 +1570,20 @@ func (r *SmartRouter) recordTunnelSuccess() {
 	r.tunCircuitOpenTil = time.Time{}
 	r.tunHalfOpenProbing = false
 	r.tunHealthMu.Unlock()
+}
+
+// peekCanAttemptTunnel reports whether the circuit breaker would currently admit a tunnel
+// attempt without claiming the half-open probe slot.
+func (r *SmartRouter) peekCanAttemptTunnel() bool {
+	r.tunHealthMu.Lock()
+	defer r.tunHealthMu.Unlock()
+	if r.tunCircuitOpenTil.IsZero() {
+		return true
+	}
+	if time.Now().Before(r.tunCircuitOpenTil) {
+		return false
+	}
+	return !r.tunHalfOpenProbing
 }
 
 // canAttemptTunnel implements a half-open circuit breaker: closed normally, open for 20s after
@@ -1538,7 +1782,7 @@ func hedgedTCPDial(ctx context.Context, dialFn DialFunc, primaryAddr string, alt
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	resCh := make(chan dialRes, 3+len(backups))
+	resCh := make(chan dialRes, 5+len(backups))
 	var claimed atomic.Bool
 	launch := func(addr string) {
 		c, e := dialFn(raceCtx, "tcp", addr)
@@ -1599,15 +1843,20 @@ func hedgedTCPDial(ctx context.Context, dialFn DialFunc, primaryAddr string, alt
 				nextBackup++
 				pending++
 				go launch(addr)
-				if nextBackup < len(backups) || hedgedPrimaryRetries < 2 {
-					hedgeTimer.Reset(650 * time.Millisecond)
+				if nextBackup < len(backups) || hedgedPrimaryRetries < 4 {
+					hedgeTimer.Reset(500 * time.Millisecond)
 				}
-			} else if hedgedPrimaryRetries < 2 {
+			} else if hedgedPrimaryRetries < 4 {
 				hedgedPrimaryRetries++
 				pending++
 				go launch(primaryAddr)
-				if hedgedPrimaryRetries < 2 {
-					hedgeTimer.Reset(850 * time.Millisecond)
+				switch hedgedPrimaryRetries {
+				case 1:
+					hedgeTimer.Reset(400 * time.Millisecond)
+				case 2:
+					hedgeTimer.Reset(600 * time.Millisecond)
+				case 3:
+					hedgeTimer.Reset(750 * time.Millisecond)
 				}
 			}
 		case <-ctx.Done():
@@ -1887,4 +2136,15 @@ func relayUDPBidirectional(ctx context.Context, client, upstream net.Conn, idleT
 	}()
 	wg.Wait()
 	close(done)
+}
+
+// isNonInitialQUICPacket reports whether pkt looks like a QUIC 1-RTT Short Header (0x40..0x7F)
+// or non-Initial Long Header (0-RTT / Handshake / Retry) datagram carrying at least a minimal
+// QUIC header + 16-byte AEAD tag (>= 24 bytes), distinct from STUN/WireGuard (top two bits 00).
+func isNonInitialQUICPacket(pkt []byte) bool {
+	if len(pkt) < 24 || dpi.IsQUICInitial(pkt) {
+		return false
+	}
+	top := pkt[0] & 0xC0
+	return top == 0x40 || top == 0xC0
 }

@@ -6,11 +6,19 @@ import (
 	"time"
 )
 
+type domainExpiry struct {
+	domain    string
+	expiresAt time.Time
+}
+
 type corrEntry struct {
 	domain    string
 	expiresAt time.Time
 	poisoned  bool
+	recent    []domainExpiry // Bounded set of non-expired domains sharing this IP (e.g. Google Anycast)
 }
+
+const maxRecentDomainsPerIP = 8
 
 type domainIPsEntry struct {
 	ips       []netip.Addr
@@ -78,10 +86,31 @@ func (c *CorrelationTable) Record(ip netip.Addr, domain string, ttl time.Duratio
 			}
 		}
 	}
+	exp := now.Add(ttl)
+	existing := c.ipToDomain[ip]
+	recent := existing.recent[:0]
+	found := false
+	for _, r := range existing.recent {
+		if !now.Before(r.expiresAt) {
+			continue
+		}
+		if r.domain == d {
+			r.expiresAt = exp
+			found = true
+		}
+		recent = append(recent, r)
+	}
+	if !found {
+		if len(recent) >= maxRecentDomainsPerIP {
+			recent = recent[1:]
+		}
+		recent = append(recent, domainExpiry{domain: d, expiresAt: exp})
+	}
 	c.ipToDomain[ip] = corrEntry{
 		domain:    d,
-		expiresAt: now.Add(ttl),
+		expiresAt: exp,
 		poisoned:  poisoned,
+		recent:    recent,
 	}
 	if poisoned {
 		c.poisonedHost[d] = now.Add(15 * time.Minute)
@@ -100,7 +129,7 @@ func (c *CorrelationTable) MarkPoisoned(domain string) {
 	c.mu.Unlock()
 }
 
-// LookupIP returns the correlated domain and poisoned status for an IP.
+// LookupIP returns the most recently correlated domain for an IP.
 func (c *CorrelationTable) LookupIP(ip netip.Addr) (string, bool) {
 	if !ip.IsValid() {
 		return "", false
@@ -115,6 +144,34 @@ func (c *CorrelationTable) LookupIP(ip netip.Addr) (string, bool) {
 		return "", false
 	}
 	return e.domain, true
+}
+
+// FindDomainForIP returns the first non-expired domain associated with ip that satisfies match
+// (checking both the latest domain and any other non-expired domains that resolved to the same
+// shared Anycast/CDN IP, such as www.youtube.com sharing an IP with www.google.com).
+func (c *CorrelationTable) FindDomainForIP(ip netip.Addr, match func(string) bool) (string, bool) {
+	if !ip.IsValid() || match == nil {
+		return "", false
+	}
+	ip = ip.Unmap()
+	now := time.Now()
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	e, ok := c.ipToDomain[ip]
+	if !ok {
+		return "", false
+	}
+	if now.Before(e.expiresAt) && match(e.domain) {
+		return e.domain, true
+	}
+	for i := len(e.recent) - 1; i >= 0; i-- {
+		r := e.recent[i]
+		if now.Before(r.expiresAt) && match(r.domain) {
+			return r.domain, true
+		}
+	}
+	return "", false
 }
 
 // WasPoisoned reports whether domain recently experienced DNS poisoning on an upstream.

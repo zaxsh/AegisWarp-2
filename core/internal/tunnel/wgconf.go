@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/aegiswarp/aegiswarp-2/core/internal/config"
 )
 
 // AmneziaObfuscationConfig configures optional AmneziaWG-compatible UDP obfuscation parameters.
@@ -53,9 +55,26 @@ type WireGuardConfig struct {
 	Obfuscation         AmneziaObfuscationConfig `json:"obfuscation"`
 }
 
-// ParseWireGuardConfFile parses a standard WireGuard or AmneziaWG .conf file.
+const maxWireGuardConfBytes = 64 * 1024
+
+// ParseWireGuardConfFile parses a standard WireGuard or AmneziaWG .conf file after validating
+// that path is a local regular .conf file within size limits.
 func ParseWireGuardConfFile(path string) (WireGuardConfig, error) {
-	raw, err := os.ReadFile(path)
+	cleaned, err := config.ValidateWireGuardConfigPath(path)
+	if err != nil {
+		return WireGuardConfig{}, fmt.Errorf("invalid WireGuard config path: %w", err)
+	}
+	fi, err := os.Lstat(cleaned)
+	if err != nil {
+		return WireGuardConfig{}, err
+	}
+	if !fi.Mode().IsRegular() || (fi.Mode()&os.ModeSymlink != 0) {
+		return WireGuardConfig{}, errors.New("WireGuard config path must be a regular non-symlink file")
+	}
+	if fi.Size() > maxWireGuardConfBytes {
+		return WireGuardConfig{}, fmt.Errorf("WireGuard config file exceeds %d bytes", maxWireGuardConfBytes)
+	}
+	raw, err := os.ReadFile(cleaned)
 	if err != nil {
 		return WireGuardConfig{}, err
 	}
