@@ -42,6 +42,37 @@ type PowerResumeHandler interface {
 	HandlePowerResume(ctx context.Context, settings config.Settings) error
 }
 
+// DataPlaneIntegrityResult reports whether the active TUN adapter, split default routes,
+// and virtual DNS server are intact in the OS network stack.
+type DataPlaneIntegrityResult struct {
+	Healthy bool
+	Issue   string
+}
+
+// DataPlaneIntegrityChecker is an optional interface implemented by live DataPlaneDrivers
+// so the Actor FSM detects silent route/DNS removal (e.g. external recovery tool or NIC reset)
+// and triggers bounded self-healing instead of reporting a fake Connected state.
+type DataPlaneIntegrityChecker interface {
+	CheckDataPlaneIntegrity(ctx context.Context, settings config.Settings) DataPlaneIntegrityResult
+	RepairDataPlane(ctx context.Context, settings config.Settings) error
+}
+
+// EngineBUpgradeResult reports the outcome of a non-disruptive background Engine B retry
+// while SmartHybrid is operating in Tunnel Standby.
+type EngineBUpgradeResult struct {
+	Upgraded            bool
+	Outcome             ConnectOutcome
+	Err                 error
+	StealthIncompatible bool
+}
+
+// StandbyUpgrader is an optional interface implemented by live DataPlaneDrivers
+// to upgrade SmartHybrid from Tunnel Standby to WireGuardUDP/ObfuscatedUDP/StealthRelay
+// without interrupting active Direct, DPI-Bypass, or Encrypted DNS traffic.
+type StandbyUpgrader interface {
+	TryUpgradeEngineB(ctx context.Context, settings config.Settings, skipStealth bool) EngineBUpgradeResult
+}
+
 // LinkQualityTracker computes rolling-window RTT, mean consecutive jitter, and packet loss
 // across the most recent N probe samples.
 type LinkQualityTracker struct {

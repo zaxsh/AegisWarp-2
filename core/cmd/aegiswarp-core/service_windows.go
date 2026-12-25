@@ -20,8 +20,10 @@ import (
 	"github.com/aegiswarp/aegiswarp-2/core/internal/fsm"
 	"github.com/aegiswarp/aegiswarp-2/core/internal/ipc"
 	"github.com/aegiswarp/aegiswarp-2/core/internal/logging"
+	"github.com/aegiswarp/aegiswarp-2/core/internal/recovery"
 	"github.com/aegiswarp/aegiswarp-2/core/internal/router"
 	"github.com/aegiswarp/aegiswarp-2/core/internal/shield"
+	"github.com/aegiswarp/aegiswarp-2/core/internal/tun"
 	"github.com/aegiswarp/aegiswarp-2/core/internal/wfp"
 	"golang.org/x/sys/windows/svc"
 )
@@ -35,13 +37,14 @@ const (
 )
 
 type serviceRuntime struct {
-	actor      *fsm.Actor
-	ipcServer  *ipc.Server
-	netGuard   *wfp.NetworkChangeGuard
-	wfpEngine  *wfp.Engine
-	routeCache *router.RouteCache
-	dnsServer  *dns.Server
-	logger     *logging.RingLogger
+	actor          *fsm.Actor
+	ipcServer      *ipc.Server
+	netGuard       *wfp.NetworkChangeGuard
+	wfpEngine      *wfp.Engine
+	routeCache     *router.RouteCache
+	dnsServer      *dns.Server
+	logger         *logging.RingLogger
+	releaseSession func()
 }
 
 type ringLogBridge struct {
@@ -79,6 +82,25 @@ func startServiceRuntime(isSCM bool) (*serviceRuntime, error) {
 	log.SetOutput(ringLogBridge{logger: logger, component: "wintun"})
 	dataDir := config.DataDir(isSCM)
 	_ = os.MkdirAll(dataDir, 0o700)
+
+	// Acquire cross-process session mutex BEFORE stale-state cleanup or connecting so
+	// --boot-cleanup never races against AegisWarp2Service startup.
+	releaseSession, lockBusy, lockErr := recovery.AcquireSessionLock(recovery.SessionMutexName, 3*time.Second)
+	if lockErr != nil {
+		logger.Warn("service", "failed acquiring session mutex %s: %v", recovery.SessionMutexName, lockErr)
+	} else if lockBusy {
+		logger.Warn("service", "session mutex %s is already held by another process", recovery.SessionMutexName)
+	} else {
+		// Single-writer stale route journal / orphaned Wintun cleanup before opening IPC/connecting.
+		journalPath := filepath.Join(dataDir, "route_journal.json")
+		if _, statErr := os.Stat(journalPath); statErr == nil {
+			if cleaned, cErr := tun.CleanupOrphanedAdapterAndJournal(journalPath); cErr != nil {
+				logger.Warn("service", "startup orphaned TUN/route cleanup warning: %v", cErr)
+			} else if cleaned {
+				logger.Info("service", "cleaned orphaned Wintun adapter/route journal from previous crash")
+			}
+		}
+	}
 
 	cfgPath := filepath.Join(dataDir, "config.json")
 	settings, err := config.LoadSettings(cfgPath)
@@ -157,7 +179,17 @@ func startServiceRuntime(isSCM bool) (*serviceRuntime, error) {
 			return res
 		},
 		RunDoctor: func(ctx context.Context) doctor.Report {
-			return doctor.Run(ctx, dataDir, "")
+			snap := actor.Status()
+			session := doctor.LiveSessionInfo{
+				Known:         true,
+				State:         string(snap.State),
+				Mode:          string(snap.Mode),
+				Protocol:      snap.Protocol,
+				TunnelStandby: snap.TunnelStandby,
+				StandbyReason: snap.StandbyReason,
+				ExpectIPv6:    driver.ExpectsTUNIPv6(),
+			}
+			return doctor.RunWithSession(ctx, dataDir, "", session, nil)
 		},
 	})
 	if err := ipcSrv.Start(); err != nil {
@@ -169,6 +201,9 @@ func startServiceRuntime(isSCM bool) (*serviceRuntime, error) {
 		}
 		if wfpEng != nil {
 			_ = wfpEng.Close()
+		}
+		if releaseSession != nil {
+			releaseSession()
 		}
 		return nil, fmt.Errorf("start IPC Named Pipe: %w", err)
 	}
@@ -188,13 +223,14 @@ func startServiceRuntime(isSCM bool) (*serviceRuntime, error) {
 	}
 
 	return &serviceRuntime{
-		actor:      actor,
-		ipcServer:  ipcSrv,
-		netGuard:   netGuard,
-		wfpEngine:  wfpEng,
-		routeCache: routeCache,
-		dnsServer:  dnsSrv,
-		logger:     logger,
+		actor:          actor,
+		ipcServer:      ipcSrv,
+		netGuard:       netGuard,
+		wfpEngine:      wfpEng,
+		routeCache:     routeCache,
+		dnsServer:      dnsSrv,
+		logger:         logger,
+		releaseSession: releaseSession,
 	}, nil
 }
 
@@ -213,6 +249,9 @@ func (rt *serviceRuntime) stop() {
 	}
 	if rt.wfpEngine != nil {
 		_ = rt.wfpEngine.Close()
+	}
+	if rt.releaseSession != nil {
+		rt.releaseSession()
 	}
 }
 

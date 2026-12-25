@@ -100,6 +100,92 @@ foreach ($f in $coreFiles) {
     Write-Host "[update] Verified $f ($dstHash)"
 }
 
+# Refresh AegisWarp2BootRecovery scheduled task XML on upgrades so legacy battery-restricted tasks are fixed.
+$targetCoreExe = Join-Path $TargetAppDir "aegiswarp-core.exe"
+$regSvc = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -ErrorAction SilentlyContinue
+if ($null -ne $regSvc -and $null -ne $regSvc.ImagePath -and $regSvc.ImagePath.ToLowerInvariant().Contains($targetCoreExe.ToLowerInvariant())) {
+    $taskName = "AegisWarp2BootRecovery"
+    $escapedExe = [System.Security.SecurityElement]::Escape($targetCoreExe)
+    $taskXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>AegisWarp-2 boot-time stale state safety-net cleanup (runs only if service is not active).</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$escapedExe</Command>
+      <Arguments>--restore-internet --boot-cleanup</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+    $tmpXml = Join-Path ([System.IO.Path]::GetTempPath()) ("aegiswarp-boot-task-" + [guid]::NewGuid().ToString("N") + ".xml")
+    try {
+        [System.IO.File]::WriteAllText($tmpXml, $taskXml, [System.Text.Encoding]::Unicode)
+        & schtasks.exe /Create /TN $taskName /XML $tmpXml /F | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to update scheduled task $taskName (exit $LASTEXITCODE)"
+        }
+        $qXml = (& schtasks.exe /Query /TN $taskName /XML) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to verify scheduled task $taskName XML (exit $LASTEXITCODE)"
+        }
+        [xml]$parsed = $qXml
+        $s = $parsed.Task.Settings
+        $p = $parsed.Task.Principals.Principal
+        $e = $parsed.Task.Actions.Exec
+        $startWhenAvail = $null
+        if ($null -ne $s -and $null -ne $s.PSObject.Properties["StartWhenAvailable"]) {
+            $startWhenAvail = [string]$s.StartWhenAvailable
+        }
+        if ($s.DisallowStartIfOnBatteries -ne "false" -or
+            $s.StopIfGoingOnBatteries -ne "false" -or
+            (-not [string]::IsNullOrWhiteSpace($startWhenAvail) -and $startWhenAvail -ne "false") -or
+            $s.MultipleInstancesPolicy -ne "IgnoreNew" -or
+            $p.UserId -ne "S-1-5-18" -or
+            $p.RunLevel -ne "HighestAvailable" -or
+            $e.Arguments.Trim() -ne "--restore-internet --boot-cleanup") {
+            throw "Updated scheduled task $taskName XML failed verification."
+        }
+        Write-Host "[update] Verified hardened scheduled task: $taskName"
+    } finally {
+        if (Test-Path -LiteralPath $tmpXml) {
+            Remove-Item -LiteralPath $tmpXml -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 if ($wasRunning) {
     Write-Host "[update] Restarting $serviceName ..."
     Start-Service -Name $serviceName

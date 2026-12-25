@@ -471,3 +471,326 @@ func TestFSMNetworkWakeFromFailoverPowerResumeAndWatchdogFailover(t *testing.T) 
 		t.Fatalf("expected watchdog failover endpoint 188.114.96.1:500 in snapshot, got %q", got)
 	}
 }
+
+type dpMockDriver struct {
+	fakeDriver
+	healthy     atomic.Bool
+	repairCount atomic.Int32
+	repairErr   atomic.Value // error
+	checkCount  atomic.Int32
+}
+
+func (d *dpMockDriver) CheckDataPlaneIntegrity(ctx context.Context, s config.Settings) DataPlaneIntegrityResult {
+	d.checkCount.Add(1)
+	if d.healthy.Load() {
+		return DataPlaneIntegrityResult{Healthy: true}
+	}
+	return DataPlaneIntegrityResult{Healthy: false, Issue: "route 0.0.0.0/1, DNS 10.64.0.2"}
+}
+
+func (d *dpMockDriver) RepairDataPlane(ctx context.Context, s config.Settings) error {
+	d.repairCount.Add(1)
+	if v := d.repairErr.Load(); v != nil {
+		if err, ok := v.(error); ok && err != nil {
+			return err
+		}
+	}
+	d.healthy.Store(true)
+	return nil
+}
+
+func TestFSMDataPlaneSelfHealDebounceAndRecoveryRequiredOnPersistentLoss(t *testing.T) {
+	drv := &dpMockDriver{}
+	drv.healthy.Store(true)
+
+	s := config.DefaultSettings()
+	s.Mode = config.ModeSmartHybrid
+	actor := NewActor(s, drv, logging.NewRingLogger(100), "2.0.1", "test.exe", nil)
+	actor.SetTelemetryInterval(20 * time.Millisecond)
+	actor.SetDataPlaneHealPolicy(2, 3, 25*time.Millisecond, 60*time.Millisecond)
+	defer actor.Shutdown()
+
+	// Must NOT check data plane while Disconnected.
+	time.Sleep(60 * time.Millisecond)
+	if drv.checkCount.Load() != 0 || drv.repairCount.Load() != 0 {
+		t.Fatalf("must not probe/repair while Disconnected: checks=%d repairs=%d", drv.checkCount.Load(), drv.repairCount.Load())
+	}
+
+	_ = actor.Connect()
+	waitForState(t, actor, StateConnected, 2*time.Second)
+
+	// Single unhealthy event must NOT trigger repair (debounce threshold = 2).
+	curGen := actor.Status().Generation
+	actor.cmdCh <- evDataPlaneCheck{gen: curGen, res: DataPlaneIntegrityResult{Healthy: false, Issue: "route 0.0.0.0/1"}}
+	time.Sleep(30 * time.Millisecond)
+	if drv.repairCount.Load() != 0 {
+		t.Fatalf("expected debounce to hold off repair after 1 miss, got %d", drv.repairCount.Load())
+	}
+
+	// Stale generation check MUST be ignored completely.
+	actor.cmdCh <- evDataPlaneCheck{gen: curGen - 1, res: DataPlaneIntegrityResult{Healthy: false, Issue: "stale"}}
+	time.Sleep(30 * time.Millisecond)
+	if drv.repairCount.Load() != 0 {
+		t.Fatalf("stale generation triggered repair!")
+	}
+
+	// 2nd consecutive failure -> triggers self-heal and recovers!
+	drv.healthy.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if drv.repairCount.Load() >= 1 && drv.healthy.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if drv.repairCount.Load() != 1 || actor.Status().State != StateConnected {
+		t.Fatalf("expected self-heal repair #1 and remain Connected, got repairs=%d state=%s", drv.repairCount.Load(), actor.Status().State)
+	}
+
+	// Persistent loss (repair never makes data plane healthy) -> bounded backoff -> RecoveryRequired!
+	drv.repairErr.Store(errors.New("adapter missing"))
+	drv.healthy.Store(false)
+	recSnap := waitForState(t, actor, StateRecoveryRequired, 3*time.Second)
+	if recSnap.ErrorCode != ErrCodeDataPlaneLost {
+		t.Fatalf("expected ErrCodeDataPlaneLost, got %q", recSnap.ErrorCode)
+	}
+	if recSnap.State == StateConnected {
+		t.Fatal("CRITICAL: fake Connected state after persistent data-plane loss!")
+	}
+}
+
+type standbyMockDriver struct {
+	fakeDriver
+	mu               sync.Mutex
+	upgradeCalls     int
+	skipStealthFlags []bool
+	upgradeFn        func(ctx context.Context, s config.Settings, skipStealth bool) EngineBUpgradeResult
+	netGuardCalls    atomic.Int32
+}
+
+func (d *standbyMockDriver) ReapplyNetworkGuard(ctx context.Context, s config.Settings) error {
+	d.netGuardCalls.Add(1)
+	return nil
+}
+
+func (d *standbyMockDriver) TryUpgradeEngineB(ctx context.Context, s config.Settings, skipStealth bool) EngineBUpgradeResult {
+	d.mu.Lock()
+	d.upgradeCalls++
+	d.skipStealthFlags = append(d.skipStealthFlags, skipStealth)
+	fn := d.upgradeFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, s, skipStealth)
+	}
+	return EngineBUpgradeResult{}
+}
+
+func TestFSMSmartHybridTunnelStandbyUpgradesNonDisruptivelyAndHandlesStealthCooldown(t *testing.T) {
+	logger := logging.NewRingLogger(100)
+	var attempt atomic.Int32
+	drv := &standbyMockDriver{
+		fakeDriver: fakeDriver{
+			startFn: func(ctx context.Context, s config.Settings, probe ConnectOutcome) (ConnectOutcome, error) {
+				if s.Mode == config.ModeSmartHybrid {
+					return ConnectOutcome{
+						Protocol:               "DPI-Bypass + Encrypted DNS (Tunnel Standby)",
+						MTU:                    1500,
+						TunnelStandby:          true,
+						StandbyReason:          "WG timeout; stealth incompatible",
+						StandbyStealthIncompat: true,
+					}, nil
+				}
+				return probe, nil
+			},
+		},
+		upgradeFn: func(ctx context.Context, s config.Settings, skipStealth bool) EngineBUpgradeResult {
+			n := attempt.Add(1)
+			if n == 1 {
+				return EngineBUpgradeResult{Err: errors.New("i/o timeout"), StealthIncompatible: true}
+			}
+			return EngineBUpgradeResult{
+				Upgraded: true,
+				Outcome: ConnectOutcome{
+					Protocol:          "WireGuardUDP",
+					Endpoint:          "162.159.192.8:500",
+					SecondaryEndpoint: "188.114.96.1:4500",
+					AnycastIP:         "172.16.0.2",
+					MTU:               1280,
+					RTTMs:             16.4,
+				},
+			}
+		},
+	}
+
+	s := config.DefaultSettings()
+	s.Mode = config.ModeSmartHybrid
+	actor := NewActor(s, drv, logger, "2.0.1", "test.exe", nil)
+	actor.SetStandbyRetryPolicy(30*time.Millisecond, 120*time.Millisecond, 5*time.Minute)
+	defer actor.Shutdown()
+
+	_ = actor.Connect()
+	standbySnap := waitForState(t, actor, StateConnected, 2*time.Second)
+	if !standbySnap.TunnelStandby {
+		t.Fatalf("expected TunnelStandby=true initially, got %+v", standbySnap)
+	}
+
+	// Wait until background Engine B upgrade succeeds non-disruptively!
+	deadline := time.Now().Add(2 * time.Second)
+	var upgraded StatusSnapshot
+	for time.Now().Before(deadline) {
+		upgraded = actor.Status()
+		if !upgraded.TunnelStandby && upgraded.Protocol == "WireGuardUDP" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if upgraded.TunnelStandby || upgraded.Protocol != "WireGuardUDP" || upgraded.Endpoint != "162.159.192.8:500" || upgraded.AnycastIP != "172.16.0.2" {
+		t.Fatalf("expected non-disruptive upgrade to WireGuardUDP, got %+v", upgraded)
+	}
+	if drv.stopCount.Load() != 0 {
+		t.Fatalf("Tunnel Standby upgrade must be non-disruptive (StopDataPlane calls=%d, want 0)", drv.stopCount.Load())
+	}
+
+	drv.mu.Lock()
+	skipFlags := append([]bool(nil), drv.skipStealthFlags...)
+	drv.mu.Unlock()
+	if len(skipFlags) < 2 || !skipFlags[0] || !skipFlags[1] {
+		t.Fatalf("expected skipStealth=true during stealth incompatibility cooldown, got %v", skipFlags)
+	}
+
+	// Verify warn-once: incompatible stealth relay warning logged only once.
+	warnCount := 0
+	for _, entry := range logger.Snapshot(200) {
+		if entry.Level == logging.LevelWarn && entry.Component == "tunnel" {
+			warnCount++
+		}
+	}
+	if warnCount != 1 {
+		t.Fatalf("expected warn-once for incompatible stealth relay, got %d warnings", warnCount)
+	}
+}
+
+func TestFSMSmartHybridStandbyCancelsOnDisconnectAndZeroVPN(t *testing.T) {
+	drv := &standbyMockDriver{
+		fakeDriver: fakeDriver{
+			startFn: func(ctx context.Context, s config.Settings, probe ConnectOutcome) (ConnectOutcome, error) {
+				if s.Mode == config.ModeSmartHybrid {
+					return ConnectOutcome{
+						Protocol:      "DPI-Bypass + Encrypted DNS (Tunnel Standby)",
+						TunnelStandby: true,
+						StandbyReason: "temporary timeout",
+					}, nil
+				}
+				return ConnectOutcome{Protocol: "DPI-Bypass + Encrypted DNS (Residential IP)"}, nil
+			},
+		},
+		upgradeFn: func(ctx context.Context, s config.Settings, skipStealth bool) EngineBUpgradeResult {
+			return EngineBUpgradeResult{
+				Upgraded: true,
+				Outcome:  ConnectOutcome{Protocol: "WireGuardUDP", Endpoint: "162.159.192.8:500"},
+			}
+		},
+	}
+
+	s := config.DefaultSettings()
+	s.Mode = config.ModeSmartHybrid
+	actor := NewActor(s, drv, logging.NewRingLogger(100), "2.0.1", "test.exe", nil)
+	actor.SetStandbyRetryPolicy(250*time.Millisecond, 500*time.Millisecond, 5*time.Minute)
+	defer actor.Shutdown()
+
+	// 1. Switch to ZeroVpnIpAccelerator before timer fires -> Engine B upgrade MUST never run!
+	_ = actor.Connect()
+	waitForState(t, actor, StateConnected, 2*time.Second)
+	oldGen := actor.Status().Generation
+	_ = actor.SetMode(config.ModeZeroVpnIpAccelerator)
+	waitForState(t, actor, StateConnected, 2*time.Second)
+	// Inject stale callback from old generation -> MUST be ignored!
+	actor.cmdCh <- evStandbyUpgradeResult{
+		gen: oldGen,
+		res: EngineBUpgradeResult{Upgraded: true, Outcome: ConnectOutcome{Protocol: "StaleWG"}},
+	}
+	time.Sleep(400 * time.Millisecond)
+	drv.mu.Lock()
+	calls := drv.upgradeCalls
+	drv.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 Engine B upgrade calls in ZeroVpnIpAccelerator, got %d", calls)
+	}
+	if actor.Status().Protocol == "StaleWG" {
+		t.Fatal("stale standby callback corrupted ZeroVpnIpAccelerator state!")
+	}
+
+	// 2. Back to SmartHybrid standby, then Disconnect -> pending retry MUST cancel immediately!
+	_ = actor.SetMode(config.ModeSmartHybrid)
+	waitForState(t, actor, StateConnected, 2*time.Second)
+	_ = actor.Disconnect()
+	time.Sleep(400 * time.Millisecond)
+	drv.mu.Lock()
+	calls = drv.upgradeCalls
+	drv.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 Engine B upgrade calls after Disconnect, got %d", calls)
+	}
+}
+
+func TestFSMFullAnycastPrivacyNeverEntersStandbyOnEngineBFailure(t *testing.T) {
+	drv := &standbyMockDriver{
+		fakeDriver: fakeDriver{
+			startFn: func(ctx context.Context, s config.Settings, probe ConnectOutcome) (ConnectOutcome, error) {
+				// FullAnycastPrivacy fails closed!
+				return ConnectOutcome{}, errors.New("all tunnel transports failed")
+			},
+		},
+	}
+	s := config.DefaultSettings()
+	s.Mode = config.ModeFullAnycastPrivacy
+	s.AutoReconnect.Enabled = false
+	actor := NewActor(s, drv, logging.NewRingLogger(100), "2.0.1", "test.exe", nil)
+	defer actor.Shutdown()
+
+	_ = actor.Connect()
+	snap := waitForState(t, actor, StateDegraded, 2*time.Second)
+	if snap.TunnelStandby || snap.State == StateConnected {
+		t.Fatalf("FullAnycastPrivacy MUST fail closed, never standby/connected: %+v", snap)
+	}
+}
+
+func TestFSMStandbyWakesEarlyOnNetworkChange(t *testing.T) {
+	drv := &standbyMockDriver{
+		fakeDriver: fakeDriver{
+			startFn: func(ctx context.Context, s config.Settings, probe ConnectOutcome) (ConnectOutcome, error) {
+				return ConnectOutcome{Protocol: "DPI-Bypass + Encrypted DNS (Tunnel Standby)", TunnelStandby: true}, nil
+			},
+		},
+		upgradeFn: func(ctx context.Context, s config.Settings, skipStealth bool) EngineBUpgradeResult {
+			return EngineBUpgradeResult{
+				Upgraded: true,
+				Outcome:  ConnectOutcome{Protocol: "WireGuardUDP", Endpoint: "162.159.192.8:500"},
+			}
+		},
+	}
+
+	s := config.DefaultSettings()
+	s.Mode = config.ModeSmartHybrid
+	actor := NewActor(s, drv, logging.NewRingLogger(100), "2.0.1", "test.exe", nil)
+	actor.SetStandbyRetryPolicy(30*time.Second, 60*time.Second, 5*time.Minute)
+	defer actor.Shutdown()
+
+	_ = actor.Connect()
+	waitForState(t, actor, StateConnected, 2*time.Second)
+
+	start := time.Now()
+	if err := actor.ReapplyNetworkGuard(); err != nil {
+		t.Fatalf("ReapplyNetworkGuard: %v", err)
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !actor.Status().TunnelStandby && actor.Status().Protocol == "WireGuardUDP" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if time.Since(start) > 1500*time.Millisecond || actor.Status().TunnelStandby {
+		t.Fatalf("expected network change to wake Tunnel Standby immediately, took %v standby=%v", time.Since(start), actor.Status().TunnelStandby)
+	}
+}

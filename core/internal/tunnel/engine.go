@@ -84,6 +84,22 @@ func (e *Engine) Start(
 	stealthURL string,
 	dialPhysical func(ctx context.Context, network, addr string) (net.Conn, error),
 ) (ActiveInfo, error) {
+	return e.StartWithOptions(ctx, cfg, endpointOverride, secondaryEndpoint, metrics, preferObfuscated, stealthURL, dialPhysical, false)
+}
+
+// StartWithOptions is identical to Start, allowing callers (e.g. Tunnel Standby background retries)
+// to skip probing a stealth relay endpoint already known to be permanently incompatible.
+func (e *Engine) StartWithOptions(
+	ctx context.Context,
+	cfg WireGuardConfig,
+	endpointOverride string,
+	secondaryEndpoint string,
+	metrics EndpointMetrics,
+	preferObfuscated bool,
+	stealthURL string,
+	dialPhysical func(ctx context.Context, network, addr string) (net.Conn, error),
+	skipStealth bool,
+) (ActiveInfo, error) {
 	if err := cfg.Validate(); err != nil {
 		return ActiveInfo{}, err
 	}
@@ -168,11 +184,14 @@ func (e *Engine) Start(
 	}
 
 	if err != nil {
+		if skipStealth {
+			return ActiveInfo{}, fmt.Errorf("WireGuard UDP transports failed (stealth relay skipped during cooldown): %w", err)
+		}
 		// Fallback step 3: StealthRelay (only activates if the configured relay actually accepts CONNECT!).
 		relay := makeRelay()
 		rtt, protoName, sErr := relay.ProbeReachability(ctx)
 		if sErr != nil {
-			return ActiveInfo{}, fmt.Errorf("all tunnel transports failed (WG: %v; Stealth: %v)", err, sErr)
+			return ActiveInfo{}, fmt.Errorf("all tunnel transports failed (WG: %v; Stealth: %w)", err, sErr)
 		}
 		info := ActiveInfo{
 			Transport:         TransportStealthRelay,

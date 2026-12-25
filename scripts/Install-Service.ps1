@@ -122,18 +122,98 @@ if ($resetPeriod -ne 86400 -or $actionCount -ne 3 -or $delay1 -ne 5000 -or $dela
 }
 Write-Host "[service] Verified ImagePath & FailureActions (reset=86400s, delays=5s/15s/60s, failureflag=1)."
 
-# Register ONSTART SYSTEM boot recovery scheduled task and verify via schtasks /Query /XML.
-$schCreateArgs = "/Create /TN `"$taskName`" /TR `"\`"$coreExe\`" --restore-internet --boot-cleanup`" /SC ONSTART /RU SYSTEM /RL HIGHEST /F"
-$taskRes = Invoke-NativeProcess -FileName "schtasks.exe" -Arguments $schCreateArgs
-if ($taskRes.ExitCode -ne 0) {
-    throw "Failed to register $taskName scheduled task (exit $($taskRes.ExitCode)): $($taskRes.Combined)"
+function Register-HardenedBootRecoveryTask {
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskName,
+        [Parameter(Mandatory = $true)][string]$CoreExePath
+    )
+    $escapedExe = [System.Security.SecurityElement]::Escape($CoreExePath)
+    $taskXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>AegisWarp-2 boot-time stale state safety-net cleanup (runs only if service is not active).</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$escapedExe</Command>
+      <Arguments>--restore-internet --boot-cleanup</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+    $tmpXml = Join-Path ([System.IO.Path]::GetTempPath()) ("aegiswarp-boot-task-" + [guid]::NewGuid().ToString("N") + ".xml")
+    try {
+        [System.IO.File]::WriteAllText($tmpXml, $taskXml, [System.Text.Encoding]::Unicode)
+        $taskRes = Invoke-NativeProcess -FileName "schtasks.exe" -Arguments "/Create /TN `"$TaskName`" /XML `"$tmpXml`" /F"
+        if ($taskRes.ExitCode -ne 0) {
+            throw "Failed to register $TaskName scheduled task (exit $($taskRes.ExitCode)): $($taskRes.Combined)"
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpXml) {
+            Remove-Item -LiteralPath $tmpXml -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $taskQueryRes = Invoke-NativeProcess -FileName "schtasks.exe" -Arguments "/Query /TN `"$TaskName`" /XML"
+    if ($taskQueryRes.ExitCode -ne 0) {
+        throw "Scheduled task $TaskName XML query failed (exit $($taskQueryRes.ExitCode)): $($taskQueryRes.Combined)"
+    }
+    [xml]$parsed = $taskQueryRes.StdOut
+    $settings = $parsed.Task.Settings
+    $principalNode = $parsed.Task.Principals.Principal
+    $execNode = $parsed.Task.Actions.Exec
+    $startWhenAvail = $null
+    if ($null -ne $settings -and $null -ne $settings.PSObject.Properties["StartWhenAvailable"]) {
+        $startWhenAvail = [string]$settings.StartWhenAvailable
+    }
+    if ($null -eq $settings -or
+        $settings.DisallowStartIfOnBatteries -ne "false" -or
+        $settings.StopIfGoingOnBatteries -ne "false" -or
+        (-not [string]::IsNullOrWhiteSpace($startWhenAvail) -and $startWhenAvail -ne "false") -or
+        $settings.MultipleInstancesPolicy -ne "IgnoreNew" -or
+        $null -eq $principalNode -or
+        $principalNode.UserId -ne "S-1-5-18" -or
+        $principalNode.RunLevel -ne "HighestAvailable" -or
+        $null -eq $execNode -or
+        $execNode.Arguments.Trim() -ne "--restore-internet --boot-cleanup") {
+        throw "Scheduled task $TaskName XML verification failed!`n$($taskQueryRes.StdOut)"
+    }
 }
 
-$taskQueryRes = Invoke-NativeProcess -FileName "schtasks.exe" -Arguments "/Query /TN `"$taskName`" /XML"
-if ($taskQueryRes.ExitCode -ne 0 -or $taskQueryRes.StdOut -notmatch "--restore-internet --boot-cleanup") {
-    throw "Scheduled task $taskName XML verification failed (exit $($taskQueryRes.ExitCode)): $($taskQueryRes.Combined)"
-}
-Write-Host "[service] Verified ONSTART SYSTEM boot recovery task: $taskName"
+# Register hardened ONSTART SYSTEM boot recovery scheduled task via XML import and verify all settings.
+Register-HardenedBootRecoveryTask -TaskName $taskName -CoreExePath $coreExe
+Write-Host "[service] Verified hardened ONSTART SYSTEM boot recovery task: $taskName"
 
 if ($StartNow) {
     Write-Host "[service] Starting $serviceName ..."

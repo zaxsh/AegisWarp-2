@@ -62,6 +62,8 @@ type LiveRuntimeDriver struct {
 	wgStallCount      int
 	lastFailoverAt    time.Time
 	wgHasIPv6         bool
+	tunEnableIPv6     bool
+	upgradeMu         sync.Mutex
 }
 
 func effectiveIPv6IfIndex(nic tun.PhysicalNICInfo) uint32 {
@@ -380,6 +382,9 @@ func (d *LiveRuntimeDriver) StartDataPlane(ctx context.Context, settings config.
 			}
 			out.Protocol = "DPI-Bypass + Encrypted DNS (Tunnel Standby)"
 			out.AnycastIP = ""
+			out.TunnelStandby = true
+			out.StandbyReason = err.Error()
+			out.StandbyStealthIncompat = tunnel.IsStealthRelayIncompatible(err)
 			d.mu.Lock()
 			d.activeEP = netip.AddrPort{}
 			d.secondaryEP = netip.AddrPort{}
@@ -498,6 +503,7 @@ func (d *LiveRuntimeDriver) StartDataPlane(ctx context.Context, settings config.
 	}
 	d.wintunDev = dev
 	d.netstack = ns
+	d.tunEnableIPv6 = enableTUNIPv6
 	d.mu.Unlock()
 
 	// 3. Apply WFP Kill Switch (FullAnycastPrivacy only; purge permanent filters in other modes).
@@ -660,6 +666,7 @@ func (d *LiveRuntimeDriver) stopDataPlaneLocked(removePermanentKS bool) error {
 	sh := d.shieldEngine
 	d.netstack = nil
 	d.wintunDev = nil
+	d.tunEnableIPv6 = false
 	d.telemetryTarget = ""
 	d.telemetryMethod = ""
 	d.telemetryFails = 0
@@ -778,6 +785,17 @@ func (d *LiveRuntimeDriver) refreshNetworkBindings(ctx context.Context, settings
 		d.mu.Unlock()
 		var fwErr error
 		if curDev != nil {
+			// Verify and restore any routes/DNS lost during transient NIC resets (e.g. Netwtw14 5002/5005).
+			if h, hErr := curDev.InspectDataPlane(); hErr == nil && !h.Healthy() {
+				if d.logger != nil {
+					d.logger.Warn("netguard", "missing data-plane state after network change (%s); re-applying routes/DNS", h.MissingSummary())
+				}
+				if rErr := curDev.EnsureRoutesAndDNS(); rErr != nil && d.logger != nil {
+					d.logger.Warn("netguard", "route/DNS re-apply warning: %v", rErr)
+				} else {
+					dns.FlushWindowsDNSCache()
+				}
+			}
 			fwErr = d.applyFirewallPolicyLocked(settings, curDev.LUID(), curNIC)
 		}
 		d.startMu.Unlock()
@@ -786,6 +804,216 @@ func (d *LiveRuntimeDriver) refreshNetworkBindings(ctx context.Context, settings
 		}
 	}
 	return nil
+}
+
+// ExpectsTUNIPv6 reports whether the active Wintun adapter expects dual-stack IPv6 routes and DNS.
+func (d *LiveRuntimeDriver) ExpectsTUNIPv6() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tunEnableIPv6
+}
+
+// CheckDataPlaneIntegrity implements DataPlaneIntegrityChecker to detect silently stripped
+// Wintun routes (0.0.0.0/1, 128.0.0.0/1, IPv6 split routes) or virtual DNS (10.64.0.2).
+func (d *LiveRuntimeDriver) CheckDataPlaneIntegrity(ctx context.Context, settings config.Settings) DataPlaneIntegrityResult {
+	d.mu.Lock()
+	dev := d.wintunDev
+	d.mu.Unlock()
+	if dev == nil {
+		return DataPlaneIntegrityResult{Healthy: false, Issue: "AegisWarp TUN device handle missing"}
+	}
+	h, err := dev.InspectDataPlane()
+	if err != nil {
+		return DataPlaneIntegrityResult{Healthy: false, Issue: fmt.Sprintf("adapter inspection failed: %v", err)}
+	}
+	if !h.Healthy() {
+		return DataPlaneIntegrityResult{Healthy: false, Issue: h.MissingSummary()}
+	}
+	return DataPlaneIntegrityResult{Healthy: true}
+}
+
+// RepairDataPlane implements DataPlaneIntegrityChecker to idempotently restore missing
+// routes and virtual DNS entries on the active Wintun adapter without dropping the session.
+func (d *LiveRuntimeDriver) RepairDataPlane(ctx context.Context, settings config.Settings) error {
+	d.startMu.Lock()
+	defer d.startMu.Unlock()
+	d.mu.Lock()
+	dev := d.wintunDev
+	nic := d.nicInfo
+	d.mu.Unlock()
+	if dev == nil {
+		return fmt.Errorf("AegisWarp TUN adapter is not open")
+	}
+	if err := dev.EnsureRoutesAndDNS(); err != nil {
+		return err
+	}
+	if settings.Mode == config.ModeFullAnycastPrivacy && settings.KillSwitch != config.KillSwitchOff {
+		if err := d.applyFirewallPolicyLocked(settings, dev.LUID(), nic); err != nil {
+			return &FirewallApplyError{Cause: err}
+		}
+	}
+	dns.FlushWindowsDNSCache()
+	return nil
+}
+
+// TryUpgradeEngineB implements StandbyUpgrader to upgrade SmartHybrid from Tunnel Standby
+// to WireGuardUDP / ObfuscatedUDP / StealthRelay non-disruptively using physical-NIC-bound sockets.
+func (d *LiveRuntimeDriver) TryUpgradeEngineB(ctx context.Context, settings config.Settings, skipStealth bool) EngineBUpgradeResult {
+	if settings.Mode != config.ModeSmartHybrid {
+		return EngineBUpgradeResult{}
+	}
+	d.upgradeMu.Lock()
+	defer d.upgradeMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return EngineBUpgradeResult{Err: err}
+	}
+	if d.tunnelEngine == nil || d.tunnelEngine.IsRunning() {
+		return EngineBUpgradeResult{}
+	}
+	d.mu.Lock()
+	startDev := d.wintunDev
+	d.mu.Unlock()
+	if startDev == nil {
+		return EngineBUpgradeResult{}
+	}
+
+	// Ensure physical NIC binding is fresh so retry sockets never loop into AegisWarp TUN.
+	if nic, nErr := tun.DiscoverActivePhysicalNIC(); nErr == nil {
+		d.mu.Lock()
+		d.nicInfo = nic
+		d.mu.Unlock()
+		d.activeIfIdx.Store(nic.InterfaceIndex)
+		d.activeIfIdx6.Store(effectiveIPv6IfIndex(nic))
+		d.smartRouter.SetPhysicalIPv6(nic.HasGlobalIPv6)
+	}
+	boundDialer := tun.NewBoundDialerDualStack(d.activeIfIdx.Load, d.activeIfIdx6.Load, 6*time.Second)
+
+	wgCfg, err := d.resolveWireGuardConfig(ctx, settings, boundDialer.DialContext)
+	if err != nil {
+		return EngineBUpgradeResult{Err: err}
+	}
+
+	d.mu.Lock()
+	lastGood := d.lastGoodEP
+	lastSec := d.lastGoodSecondary
+	d.mu.Unlock()
+
+	candidates := tunnel.DefaultAnycastCandidates()
+	if lastGood != "" {
+		candidates = append([]string{lastGood}, candidates...)
+	}
+	ep := "162.159.192.1:2408"
+	secEP := "188.114.96.1:500"
+	var metrics tunnel.EndpointMetrics
+	var initSamples []LinkSample
+	prober := d.newProber()
+	activeProf := findActiveProfile(settings)
+	if activeProf.Type == "wireguard" && activeProf.RawConfigPath != "" {
+		ep = wgCfg.Endpoint
+		secEP = ""
+		sum := prober.ProbeAll(ctx, []string{ep})
+		if sum.Primary.Reachable {
+			metrics = tunnel.EndpointMetrics{RTTMs: sum.Primary.RTTMs, JitterMs: sum.Primary.JitterMs, PacketLoss: sum.Primary.PacketLoss}
+			initSamples = toLinkSamples(sum.Primary.Samples)
+		}
+	} else {
+		sum := prober.ProbeAll(ctx, candidates)
+		if sum.Primary.Reachable {
+			ep = sum.Primary.Endpoint
+			if sum.Secondary != nil {
+				secEP = sum.Secondary.Endpoint
+			}
+			metrics = tunnel.EndpointMetrics{RTTMs: sum.Primary.RTTMs, JitterMs: sum.Primary.JitterMs, PacketLoss: sum.Primary.PacketLoss}
+			initSamples = toLinkSamples(sum.Primary.Samples)
+		} else {
+			if lastGood != "" {
+				ep = lastGood
+			}
+			if lastSec != "" && lastSec != ep {
+				secEP = lastSec
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return EngineBUpgradeResult{Err: err}
+	}
+
+	activeInfo, err := d.tunnelEngine.StartWithOptions(
+		ctx,
+		wgCfg,
+		ep,
+		secEP,
+		metrics,
+		settings.PreferObfuscatedUDP,
+		settings.StealthRelayEndpoint,
+		boundDialer.DialContext,
+		skipStealth,
+	)
+	if err != nil {
+		return EngineBUpgradeResult{
+			Err:                 err,
+			StealthIncompatible: tunnel.IsStealthRelayIncompatible(err),
+		}
+	}
+
+	// Re-check cancellation and live Wintun handle identity before publishing the upgraded tunnel.
+	d.mu.Lock()
+	if ctx.Err() != nil || d.wintunDev == nil || d.wintunDev != startDev {
+		sameDev := d.wintunDev == startDev || d.wintunDev == nil
+		d.mu.Unlock()
+		if sameDev {
+			d.tunnelEngine.Stop()
+		}
+		return EngineBUpgradeResult{Err: context.Canceled}
+	}
+	wgHasIPv6 := false
+	if activeInfo.Transport != tunnel.TransportStealthRelay {
+		for _, pfx := range wgCfg.Addresses {
+			if pfx.Addr().Unmap().Is6() {
+				wgHasIPv6 = true
+				break
+			}
+		}
+	}
+	proto := uint8(wfp.ProtoUDP)
+	if activeInfo.Transport == tunnel.TransportStealthRelay {
+		proto = wfp.ProtoTCP
+		d.telemetryTarget = activeInfo.Endpoint
+		d.telemetryMethod = tunnel.ProbeMethodTCP
+	} else {
+		d.telemetryTarget = activeInfo.Endpoint
+		d.telemetryMethod = ""
+		if activeInfo.Endpoint != "" {
+			d.lastGoodEP = activeInfo.Endpoint
+			d.lastGoodSecondary = activeInfo.SecondaryEndpoint
+		}
+	}
+	d.activeProto = proto
+	d.activeEP = parseAddrPortOrZero(activeInfo.Endpoint)
+	d.secondaryEP = parseAddrPortOrZero(activeInfo.SecondaryEndpoint)
+	d.lastWGCheckRx = 0
+	d.lastWGCheckTx = 0
+	d.wgStallCount = 0
+	d.telemetryFails = 0
+	d.wgHasIPv6 = wgHasIPv6
+	d.mu.Unlock()
+
+	d.smartRouter.SetDialers(boundDialer.DialContext, d.tunnelEngine.DialContext)
+
+	outcome := ConnectOutcome{
+		Protocol:          string(activeInfo.Transport),
+		Endpoint:          activeInfo.Endpoint,
+		SecondaryEndpoint: activeInfo.SecondaryEndpoint,
+		AnycastIP:         activeInfo.TunnelIPv4,
+		MTU:               activeInfo.MTU,
+		RTTMs:             activeInfo.RTTMs,
+		JitterMs:          activeInfo.JitterMs,
+		PacketLossPct:     activeInfo.PacketLossPct,
+		InitialSamples:    initSamples,
+	}
+	return EngineBUpgradeResult{Upgraded: true, Outcome: outcome}
 }
 
 // CheckAndHealTunnel implements TunnelHealthHealer: detects blackholed/stalled WireGuard tunnels

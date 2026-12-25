@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/aegiswarp/aegiswarp-2/core/internal/config"
 	"github.com/aegiswarp/aegiswarp-2/core/internal/doctor"
+	"github.com/aegiswarp/aegiswarp-2/core/internal/ipc"
 	"github.com/aegiswarp/aegiswarp-2/core/internal/recovery"
 )
 
@@ -78,7 +80,20 @@ func run(args []string) int {
 				return ExitUsage
 			}
 		}
-		rep := doctor.Run(context.Background(), config.DataDir(false), "")
+		var liveSession doctor.LiveSessionInfo
+		sCtx, sCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		if snap, sErr := ipc.NewClient(ipc.DefaultPipeName).Status(sCtx); sErr == nil {
+			liveSession = doctor.LiveSessionInfo{
+				Known:         true,
+				State:         string(snap.State),
+				Mode:          string(snap.Mode),
+				Protocol:      snap.Protocol,
+				TunnelStandby: snap.TunnelStandby,
+				StandbyReason: snap.StandbyReason,
+			}
+		}
+		sCancel()
+		rep := doctor.RunWithSession(context.Background(), config.DataDir(false), "", liveSession, nil)
 		if jsonOut {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -114,6 +129,13 @@ func run(args []string) int {
 			}
 			fmt.Fprintf(os.Stderr, "ERROR: restore-internet failed: %v\n", err)
 			return ExitError
+		}
+		if rep.Skipped {
+			fmt.Printf("Boot cleanup skipped: %s (active session left untouched)\n", rep.SkipReason)
+			if len(rep.Warnings) > 0 {
+				fmt.Fprintf(os.Stderr, "Warnings: %s\n", strings.Join(rep.Warnings, "; "))
+			}
+			return ExitOK
 		}
 		fmt.Printf("Internet recovery complete (WFP removed=%v, TUN cleaned=%v, DNS flushed=%v)\n",
 			rep.WfpObjectsRemoved, rep.TunAdapterCleaned, rep.DNSFlushed)

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,8 +59,64 @@ type WintunDevice struct {
 	session     wintun.Session
 	luid        winipcfg.LUID
 	mtu         int
+	enableIPv6  bool
 	journalPath string
 	closed      bool
+}
+
+// DataPlaneHealth summarizes whether the expected AegisWarp TUN adapter, split routes,
+// and virtual DNS server are currently present in the Windows network stack.
+type DataPlaneHealth struct {
+	AdapterPresent bool `json:"adapter_present"`
+	AdapterUp      bool `json:"adapter_up"`
+	HasIPv4Route1  bool `json:"has_ipv4_route_0_1"`
+	HasIPv4Route2  bool `json:"has_ipv4_route_128_1"`
+	HasIPv4DNS     bool `json:"has_ipv4_dns"`
+	ExpectIPv6     bool `json:"expect_ipv6"`
+	HasIPv6Route1  bool `json:"has_ipv6_route_0_1,omitempty"`
+	HasIPv6Route2  bool `json:"has_ipv6_route_8000_1,omitempty"`
+	HasIPv6DNS     bool `json:"has_ipv6_dns,omitempty"`
+}
+
+func (h DataPlaneHealth) Healthy() bool {
+	if !h.AdapterPresent || !h.AdapterUp || !h.HasIPv4Route1 || !h.HasIPv4Route2 || !h.HasIPv4DNS {
+		return false
+	}
+	if h.ExpectIPv6 && (!h.HasIPv6Route1 || !h.HasIPv6Route2 || !h.HasIPv6DNS) {
+		return false
+	}
+	return true
+}
+
+func (h DataPlaneHealth) MissingSummary() string {
+	var missing []string
+	if !h.AdapterPresent {
+		return "adapter AegisWarp TUN missing"
+	}
+	if !h.AdapterUp {
+		missing = append(missing, "adapter not UP")
+	}
+	if !h.HasIPv4Route1 {
+		missing = append(missing, "route 0.0.0.0/1")
+	}
+	if !h.HasIPv4Route2 {
+		missing = append(missing, "route 128.0.0.0/1")
+	}
+	if !h.HasIPv4DNS {
+		missing = append(missing, "DNS "+VirtualDNSIP)
+	}
+	if h.ExpectIPv6 {
+		if !h.HasIPv6Route1 {
+			missing = append(missing, "route ::/1")
+		}
+		if !h.HasIPv6Route2 {
+			missing = append(missing, "route 8000::/1")
+		}
+		if !h.HasIPv6DNS {
+			missing = append(missing, "DNS "+VirtualDNSIPv6)
+		}
+	}
+	return strings.Join(missing, ", ")
 }
 
 var (
@@ -294,6 +351,7 @@ func OpenWintunDeviceContext(ctx context.Context, mtu int, journalPath string, e
 		session:     session,
 		luid:        luid,
 		mtu:         mtu,
+		enableIPv6:  enableIPv6,
 		journalPath: journalPath,
 	}, nil
 }
@@ -384,7 +442,189 @@ func writeRouteJournal(path string, j RouteJournal) {
 
 func (d *WintunDevice) LUID() uint64     { return uint64(d.luid) }
 func (d *WintunDevice) MTU() int         { return d.mtu }
+func (d *WintunDevice) EnableIPv6() bool { return d.enableIPv6 }
 func (d *WintunDevice) Session() wintun.Session { return d.session }
+
+// InspectDataPlane verifies that this active Wintun adapter is UP with all expected
+// split default routes and virtual DNS entries still intact in Windows.
+func (d *WintunDevice) InspectDataPlane() (DataPlaneHealth, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return DataPlaneHealth{ExpectIPv6: d.enableIPv6}, windows.ERROR_HANDLE_EOF
+	}
+	luid := uint64(d.luid)
+	expectV6 := d.enableIPv6
+	d.mu.Unlock()
+	return InspectAdapterDataPlane(luid, expectV6)
+}
+
+// EnsureRoutesAndDNS idempotently re-applies missing IP/DNS/metric/split-default routes
+// on the live Wintun adapter without tearing down the packet ring session.
+func (d *WintunDevice) EnsureRoutesAndDNS() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return windows.ERROR_HANDLE_EOF
+	}
+	luid := d.luid
+	mtu := d.mtu
+	journalPath := d.journalPath
+	enableV6 := d.enableIPv6
+	d.mu.Unlock()
+
+	if err := ensureAdapterIPAndRoutes(luid, mtu, journalPath, enableV6); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureAdapterIPAndRoutes(luid winipcfg.LUID, mtu int, journalPath string, enableIPv6 bool) error {
+	addrPrefix := netip.MustParsePrefix(VirtualTunCIDR)
+	if err := luid.SetIPAddressesForFamily(windows.AF_INET, []netip.Prefix{addrPrefix}); err != nil {
+		return fmt.Errorf("SetIPAddresses(%s): %w", VirtualTunCIDR, err)
+	}
+	dnsIP := netip.MustParseAddr(VirtualDNSIP)
+	if err := luid.SetDNS(windows.AF_INET, []netip.Addr{dnsIP}, nil); err != nil {
+		return fmt.Errorf("SetDNS(%s): %w", VirtualDNSIP, err)
+	}
+	if ipif, err := luid.IPInterface(windows.AF_INET); err == nil && ipif != nil {
+		ipif.NLMTU = uint32(mtu)
+		ipif.UseAutomaticMetric = false
+		ipif.Metric = 1
+		_ = ipif.Set()
+	}
+
+	addIdempotent := func(pfx netip.Prefix, nh netip.Addr) error {
+		err := luid.AddRoute(pfx, nh, 1)
+		if err != nil && !errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
+			return err
+		}
+		return nil
+	}
+
+	v4NextHop := netip.MustParseAddr("0.0.0.0")
+	if err := addIdempotent(netip.MustParsePrefix("0.0.0.0/1"), v4NextHop); err != nil {
+		return fmt.Errorf("AddRoute(0.0.0.0/1): %w", err)
+	}
+	if err := addIdempotent(netip.MustParsePrefix("128.0.0.0/1"), v4NextHop); err != nil {
+		return fmt.Errorf("AddRoute(128.0.0.0/1): %w", err)
+	}
+	routesRecorded := []string{"0.0.0.0/1", "128.0.0.0/1"}
+
+	if enableIPv6 {
+		v6Prefix := netip.MustParsePrefix(VirtualTunCIDRv6)
+		if v6Err := luid.SetIPAddressesForFamily(windows.AF_INET6, []netip.Prefix{v6Prefix}); v6Err == nil {
+			_ = luid.SetDNS(windows.AF_INET6, []netip.Addr{netip.MustParseAddr(VirtualDNSIPv6)}, nil)
+			if ipif6, e6 := luid.IPInterface(windows.AF_INET6); e6 == nil && ipif6 != nil {
+				ipif6.NLMTU = uint32(mtu)
+				ipif6.UseAutomaticMetric = false
+				ipif6.Metric = 1
+				_ = ipif6.Set()
+			}
+			v6NextHop := netip.MustParseAddr("::")
+			if e1 := addIdempotent(netip.MustParsePrefix("::/1"), v6NextHop); e1 == nil {
+				if e2 := addIdempotent(netip.MustParsePrefix("8000::/1"), v6NextHop); e2 == nil {
+					routesRecorded = append(routesRecorded, "::/1", "8000::/1")
+				}
+			}
+		}
+	}
+
+	if journalPath != "" {
+		writeRouteJournal(journalPath, RouteJournal{
+			AdapterName: AdapterName,
+			LUID:        uint64(luid),
+			Routes:      routesRecorded,
+		})
+	}
+	return nil
+}
+
+// InspectAdapterDataPlane reads live interface status, routes, and DNS servers for the given LUID.
+// Safe to invoke from non-elevated processes (does not open a Wintun driver handle).
+func InspectAdapterDataPlane(rawLUID uint64, expectIPv6 bool) (DataPlaneHealth, error) {
+	h := DataPlaneHealth{ExpectIPv6: expectIPv6}
+	if rawLUID == 0 {
+		return h, nil
+	}
+	luid := winipcfg.LUID(rawLUID)
+	ifRow, err := luid.Interface()
+	if err != nil || ifRow == nil {
+		return h, err
+	}
+	h.AdapterPresent = true
+	h.AdapterUp = ifRow.OperStatus == winipcfg.IfOperStatusUp
+
+	v4R1 := netip.MustParsePrefix("0.0.0.0/1")
+	v4R2 := netip.MustParsePrefix("128.0.0.0/1")
+	if routes4, rErr := winipcfg.GetIPForwardTable2(windows.AF_INET); rErr == nil {
+		for _, r := range routes4 {
+			if r.InterfaceLUID != luid {
+				continue
+			}
+			pfx := r.DestinationPrefix.Prefix()
+			if pfx == v4R1 {
+				h.HasIPv4Route1 = true
+			} else if pfx == v4R2 {
+				h.HasIPv4Route2 = true
+			}
+		}
+	}
+
+	wantDNS4 := netip.MustParseAddr(VirtualDNSIP)
+	wantDNS6 := netip.MustParseAddr(VirtualDNSIPv6)
+	if dnsList, dErr := luid.DNS(); dErr == nil {
+		for _, ip := range dnsList {
+			u := ip.Unmap()
+			if u == wantDNS4 {
+				h.HasIPv4DNS = true
+			} else if u == wantDNS6 {
+				h.HasIPv6DNS = true
+			}
+		}
+	}
+
+	if expectIPv6 {
+		v6R1 := netip.MustParsePrefix("::/1")
+		v6R2 := netip.MustParsePrefix("8000::/1")
+		if routes6, rErr := winipcfg.GetIPForwardTable2(windows.AF_INET6); rErr == nil {
+			for _, r := range routes6 {
+				if r.InterfaceLUID != luid {
+					continue
+				}
+				pfx := r.DestinationPrefix.Prefix()
+				if pfx == v6R1 {
+					h.HasIPv6Route1 = true
+				} else if pfx == v6R2 {
+					h.HasIPv6Route2 = true
+				}
+			}
+		}
+	}
+
+	return h, nil
+}
+
+// InspectAdapterDataPlaneByName locates an adapter by FriendlyName via GetAdaptersAddresses
+// (works non-elevated for --doctor) and checks its live split routes and virtual DNS.
+func InspectAdapterDataPlaneByName(name string, expectIPv6 bool) (DataPlaneHealth, uint64, error) {
+	if strings.TrimSpace(name) == "" {
+		name = AdapterName
+	}
+	addrs, err := winipcfg.GetAdaptersAddresses(windows.AF_UNSPEC, winipcfg.GAAFlagDefault)
+	if err != nil {
+		return DataPlaneHealth{ExpectIPv6: expectIPv6}, 0, err
+	}
+	for _, a := range addrs {
+		if strings.EqualFold(strings.TrimSpace(a.FriendlyName()), name) {
+			luid := uint64(a.LUID)
+			h, iErr := InspectAdapterDataPlane(luid, expectIPv6)
+			return h, luid, iErr
+		}
+	}
+	return DataPlaneHealth{ExpectIPv6: expectIPv6}, 0, nil
+}
 
 // ReceivePacketZeroCopy returns a direct slice into the Wintun receive ring.
 // Caller MUST call ReleaseReceivePacket(pkt) promptly after copying/injecting into gVisor.

@@ -187,6 +187,9 @@ func runCLI(args []string) int {
 		} else {
 			fmt.Print(doctor.FormatTable(rep))
 		}
+		if !rep.Healthy {
+			return ExitError
+		}
 		return ExitOK
 
 	case "netshield":
@@ -263,6 +266,9 @@ func formatStatusLine(s fsm.StatusSnapshot) string {
 	}
 	if s.Protocol != "" {
 		parts = append(parts, fmt.Sprintf("Proto=%s", s.Protocol))
+	}
+	if s.TunnelStandby {
+		parts = append(parts, "Standby=true")
 	}
 	if s.Endpoint != "" {
 		parts = append(parts, fmt.Sprintf("Endpoint=%s", s.Endpoint))

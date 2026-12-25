@@ -51,13 +51,41 @@ func (s *StealthRelay) SetPacketListener(fn dns.PacketListenerFunc) {
 	s.ListenPacket = fn
 }
 
+// ErrStealthRelayIncompatible marks a relay endpoint that permanently cannot act as a CONNECT proxy
+// (e.g. a DoH endpoint returning HTTP 400/404/405 or an invalid URL), as opposed to transient timeouts.
+var ErrStealthRelayIncompatible = errors.New("stealth relay endpoint incompatible with CONNECT tunneling")
+
+// IsStealthRelayIncompatible reports whether err indicates a permanently incompatible stealth endpoint.
+func IsStealthRelayIncompatible(err error) bool {
+	return errors.Is(err, ErrStealthRelayIncompatible)
+}
+
+func isTransientNetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "i/o timeout") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "unreachable") ||
+		strings.Contains(lower, "temporary failure")
+}
+
 // ProbeReachability verifies that the configured StealthRelay endpoint actually accepts an
 // HTTP/2 or HTTP/1.1 CONNECT tunnel over uTLS TCP/443 — never falsely reporting "Connected"
 // against non-proxy HTTPS hosts (like DoH endpoints that return HTTP 400 to CONNECT).
 func (s *StealthRelay) ProbeReachability(ctx context.Context) (time.Duration, string, error) {
 	u, err := url.Parse(s.EndpointURL)
 	if err != nil || u.Host == "" {
-		return 0, "", fmt.Errorf("invalid stealth relay URL %q", s.EndpointURL)
+		return 0, "", fmt.Errorf("%w: invalid stealth relay URL %q", ErrStealthRelayIncompatible, s.EndpointURL)
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -66,6 +94,12 @@ func (s *StealthRelay) ProbeReachability(ctx context.Context) (time.Duration, st
 	start := time.Now()
 	conn, err := s.DialConnectTunnel(probeCtx, "1.1.1.1:443")
 	if err != nil {
+		if IsStealthRelayIncompatible(err) {
+			return 0, "", fmt.Errorf("stealth relay %s does not support CONNECT tunneling: %w", s.EndpointURL, err)
+		}
+		if isTransientNetErr(err) {
+			return 0, "", fmt.Errorf("stealth relay %s temporarily unreachable: %w", s.EndpointURL, err)
+		}
 		return 0, "", fmt.Errorf("stealth relay %s does not support CONNECT tunneling: %w", s.EndpointURL, err)
 	}
 	rtt := time.Since(start)
@@ -125,7 +159,7 @@ func (s *StealthRelay) DialConnectTunnel(ctx context.Context, targetAddr string)
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = uConn.Close()
-		return nil, fmt.Errorf("stealth relay CONNECT rejected: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("%w: HTTP %d", ErrStealthRelayIncompatible, resp.StatusCode)
 	}
 	// Preserve any bytes buffered past the HTTP response headers inside bufio.Reader!
 	return &bufferedConn{Conn: uConn, br: br}, nil
@@ -157,7 +191,7 @@ func dialHTTP2Connect(ctx context.Context, tlsConn net.Conn, targetAddr string) 
 		_ = resp.Body.Close()
 		_ = pw.Close()
 		_ = cc.Close()
-		return nil, fmt.Errorf("stealth relay H2 CONNECT rejected: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("%w: H2 HTTP %d", ErrStealthRelayIncompatible, resp.StatusCode)
 	}
 	return &h2ConnectConn{
 		reader: resp.Body,

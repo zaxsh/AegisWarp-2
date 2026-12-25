@@ -47,8 +47,79 @@ type Report struct {
 	Checks         []CheckResult `json:"checks"`
 }
 
-// Run executes the complete AegisWarp-2 self-diagnostic suite.
+// LiveSessionInfo captures live daemon session state so doctor can verify the real data plane
+// (routes, DNS, Tunnel Standby) without producing false positives when Disconnected or Zero-VPN.
+type LiveSessionInfo struct {
+	Known         bool   `json:"known"`
+	State         string `json:"state"`
+	Mode          string `json:"mode"`
+	Protocol      string `json:"protocol"`
+	TunnelStandby bool   `json:"tunnel_standby"`
+	StandbyReason string `json:"standby_reason,omitempty"`
+	ExpectIPv6    bool   `json:"expect_ipv6"`
+}
+
+// InspectDataPlaneFunc allows deterministic unit testing of the live data-plane doctor check.
+type InspectDataPlaneFunc func(expectIPv6 bool) (tun.DataPlaneHealth, error)
+
+// EvaluateDataPlaneCheck verifies that when the service claims Connected, the AegisWarp TUN
+// adapter is UP with all expected split routes and virtual DNS entries still present.
+func EvaluateDataPlaneCheck(session LiveSessionInfo, inspect InspectDataPlaneFunc) (CheckStatus, string) {
+	if !session.Known {
+		return StatusPass, "Service session unknown/offline (live TUN route/DNS check skipped)"
+	}
+	if session.State != "Connected" {
+		return StatusPass, fmt.Sprintf("Session is %s (live TUN route/DNS check skipped)", session.State)
+	}
+	if inspect == nil {
+		inspect = func(expectIPv6 bool) (tun.DataPlaneHealth, error) {
+			h, _, err := tun.InspectAdapterDataPlaneByName(tun.AdapterName, expectIPv6)
+			return h, err
+		}
+	}
+	h, err := inspect(session.ExpectIPv6)
+	if err != nil {
+		return StatusFail, fmt.Sprintf("Failed inspecting %s while Connected: %v", tun.AdapterName, err)
+	}
+	if !h.Healthy() {
+		return StatusFail, fmt.Sprintf("Connected state mismatch — missing on %s: %s", tun.AdapterName, h.MissingSummary())
+	}
+	if session.ExpectIPv6 {
+		return StatusPass, fmt.Sprintf("%s UP; IPv4/IPv6 split routes and DNS (%s, %s) verified", tun.AdapterName, tun.VirtualDNSIP, tun.VirtualDNSIPv6)
+	}
+	return StatusPass, fmt.Sprintf("%s UP; IPv4 split routes (0.0.0.0/1, 128.0.0.0/1) and DNS (%s) verified", tun.AdapterName, tun.VirtualDNSIP)
+}
+
+// EvaluateTunnelStandbyCheck warns clearly when SmartHybrid is stuck in Tunnel Standby
+// without raising false alarms when Disconnected, ZeroVpnIpAccelerator, or FullAnycastPrivacy.
+func EvaluateTunnelStandbyCheck(session LiveSessionInfo) (CheckStatus, string) {
+	if !session.Known || session.State != "Connected" {
+		return StatusPass, "Not applicable (session not Connected)"
+	}
+	if session.Mode != string(config.ModeSmartHybrid) {
+		return StatusPass, fmt.Sprintf("Not applicable (mode=%s)", session.Mode)
+	}
+	if session.TunnelStandby || strings.Contains(session.Protocol, "Tunnel Standby") {
+		detail := "SmartHybrid is in DPI-Bypass + Encrypted DNS (Tunnel Standby); background Engine B upgrade active"
+		if session.StandbyReason != "" {
+			detail += fmt.Sprintf(" (%s)", session.StandbyReason)
+		}
+		return StatusWarn, detail
+	}
+	proto := session.Protocol
+	if proto == "" {
+		proto = "active"
+	}
+	return StatusPass, fmt.Sprintf("SmartHybrid Engine B active (%s)", proto)
+}
+
+// Run executes the complete AegisWarp-2 self-diagnostic suite without live session context.
 func Run(ctx context.Context, dataDir string, wfpDLLPath string) Report {
+	return RunWithSession(ctx, dataDir, wfpDLLPath, LiveSessionInfo{}, nil)
+}
+
+// RunWithSession executes all 11 preflight checks plus live data-plane and Tunnel Standby checks.
+func RunWithSession(ctx context.Context, dataDir string, wfpDLLPath string, session LiveSessionInfo, inspect InspectDataPlaneFunc) Report {
 	rep := Report{
 		GeneratedAtUTC: time.Now().UTC(),
 		Healthy:        true,
@@ -225,6 +296,16 @@ func Run(ctx context.Context, dataDir string, wfpDLLPath string) Report {
 			return StatusWarn, fmt.Sprintf("CA generated (SHA1=%s) but not trusted in LocalMachine\\Root; connect via AegisWarp2Service", thumb)
 		}
 		return StatusWarn, "Not yet initialized (generated and trusted automatically on first elevated Connect)"
+	})
+
+	// 12. Live Data Plane Integrity (only enforced when service reports Connected)
+	add("data_plane_integrity", "Active Data Plane (Routes & DNS)", func() (CheckStatus, string) {
+		return EvaluateDataPlaneCheck(session, inspect)
+	})
+
+	// 13. SmartHybrid Tunnel Standby visibility
+	add("tunnel_standby", "SmartHybrid Engine B Status", func() (CheckStatus, string) {
+		return EvaluateTunnelStandbyCheck(session)
 	})
 
 	return rep
